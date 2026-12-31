@@ -14,6 +14,8 @@ Foculume/                                         # 跨平台本地搜索工具
 ├── CLAUDE.md                                     # 与 AGENTS.md 保持字节一致的工程规则
 ├── Cargo.lock                                    # 锁定工作区依赖版本
 ├── Cargo.toml                                    # 定义工作区、开发配置和依赖补丁
+├── LICENSE-APACHE                                # Apache License 2.0 全文
+├── LICENSE-MIT                                   # MIT 许可证全文
 ├── README.md                                     # 项目介绍与包目录职责图
 ├── compat/                                       # 第三方依赖兼容层
 │   └── xattr/                                    # Unix 扩展属性兼容包
@@ -59,3 +61,7 @@ Foculume/                                         # 跨平台本地搜索工具
 成功打开的条目路径、使用次数和时间另存于本地数据目录的 `Foculume/usage.json`。无法编码为 Unicode 的路径仅在本次运行计分。
 
 多个实例通过同目录的 `usage.json.lock` 串行更新。锁文件会保留，退出或写完时由系统释放锁，运行期间请勿删除。后台线程在锁内重读并合并本次尚未保存的次数，搜索使用内存快照。文件不存在或 JSON 损坏时从空记录开始。读取或保存失败时保留待写增量，下次记录可编码路径时重试。退出时尚未落盘的增量可能丢失。
+
+## 开源协议
+
+本项目采用双协议（`MIT OR Apache-2.0`），你可以选择遵循 [MIT 许可证](LICENSE-MIT) 或 [Apache License 2.0](LICENSE-APACHE) 中的任意一种。
