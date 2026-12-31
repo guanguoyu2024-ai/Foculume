@@ -57,6 +57,7 @@ struct Panel {
     history: History,
     writes: std::sync::mpsc::Sender<clipboard::Write>,
     selected: Option<usize>,
+    manual_selection: bool,
     index: Option<Index>,
     pending: Option<Task<()>>,
     opening: opening::Opening,
@@ -68,13 +69,14 @@ impl Panel {
     fn search(&mut self, cx: &mut Context<Self>) {
         self.opening.invalidate();
         self.selected = Some(0);
+        self.manual_selection = false;
         self.error = None;
         self.results.clear();
         cx.notify();
-        self.query(false, cx);
+        self.query(cx);
     }
 
-    fn query(&mut self, refresh_history: bool, cx: &mut Context<Self>) {
+    fn query(&mut self, cx: &mut Context<Self>) {
         let index = self.index.clone();
         let query = self.input.text.clone();
         let usage = self.usage.clone();
@@ -114,10 +116,13 @@ impl Panel {
                 })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
-                if refresh_history {
-                    // 以结果到达时的选择为准，避免覆盖等待期间的方向键操作。
-                    panel.selected = refreshed_selection(&panel.results, panel.selected, &results);
-                }
+                // 排序期间仍可操作方向键，必须按回调执行时的选择重新定位。
+                panel.selected = selection_after_query(
+                    &panel.results,
+                    panel.selected,
+                    &results,
+                    panel.manual_selection,
+                );
                 panel.results = results;
                 cx.notify();
             });
@@ -147,13 +152,16 @@ impl Panel {
             return;
         }
         match event.keystroke.key.as_str() {
-            "up" => self.selected = Some(self.selected.unwrap_or_default().saturating_sub(1)),
-            "down" => {
-                self.selected = Some(
+            key @ ("up" | "down") => {
+                let next = if key == "up" {
+                    self.selected.unwrap_or_default().saturating_sub(1)
+                } else {
                     self.selected
                         .map_or(0, |i| i + 1)
-                        .min(self.results.len().saturating_sub(1)),
-                )
+                        .min(self.results.len().saturating_sub(1))
+                };
+                self.manual_selection |= self.selected != Some(next);
+                self.selected = Some(next);
             }
             "backspace" => {
                 self.input.backspace();
@@ -424,7 +432,7 @@ fn main() {
                             .update(cx, |panel: &mut Panel, cx| {
                                 panel.history.push(&text);
                                 if panel.input.text.starts_with("cb ") {
-                                    panel.query(true, cx);
+                                    panel.query(cx);
                                 }
                             })
                             .is_err()
@@ -456,7 +464,7 @@ fn main() {
                                     && panel.selected == Some(0)
                                     && !panel.opening.active()
                                 {
-                                    panel.query(false, cx);
+                                    panel.query(cx);
                                 }
                             })
                             .is_err()
@@ -474,7 +482,7 @@ fn main() {
                     let _ = panel.update(cx, |panel: &mut Panel, cx| {
                         panel.index = Some(index);
                         if !panel.opening.active() && !panel.input.text.starts_with("cb ") {
-                            panel.search(cx);
+                            panel.query(cx);
                         }
                     });
                 })
@@ -488,6 +496,7 @@ fn main() {
                     input: input::Input::default(),
                     results: Vec::new(),
                     selected: Some(0),
+                    manual_selection: false,
                     index: None,
                     pending: None,
                     opening: opening::Opening::default(),
@@ -554,22 +563,70 @@ fn selected_row<'a>(
     Some(row)
 }
 
-fn refreshed_selection(old: &[Row], selected: Option<usize>, new: &[Row]) -> Option<usize> {
+fn selection_after_query(
+    old: &[Row],
+    selected: Option<usize>,
+    new: &[Row],
+    manual: bool,
+) -> Option<usize> {
     let i = selected?;
     if old.is_empty() {
         return Some(0);
     }
-    // 摘要可能相同。原文被淘汰后取消选择，防止回车误写同位置的新内容。
-    let Action::Copy(value) = &old.get(i)?.action else {
-        return None;
-    };
-    new.iter()
-        .position(|row| matches!(&row.action,Action::Copy(text) if text==value))
+    // 未操作时跟随新的最高分项。手动选择按路径，剪贴板按完整原文，避免同名或同摘要误选。
+    match &old.get(i)?.action {
+        Action::Open(_) if !manual => Some(0),
+        Action::Open(item) => new
+            .iter()
+            .position(|row| matches!(&row.action, Action::Open(other) if other.id == item.id)),
+        Action::Copy(value) => new
+            .iter()
+            .position(|row| matches!(&row.action, Action::Copy(text) if text == value)),
+    }
 }
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::{History, Row, preview, refreshed_selection, selected_row};
+    use super::{
+        Action, History, Kind, Row, SearchItem, preview, selected_row, selection_after_query,
+    };
+
+    fn file(id: &str) -> Row {
+        let item = SearchItem::new(Kind::File, "同名".into(), id.into());
+        Row {
+            label: "文件",
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            ranges: vec![],
+            action: Action::Open(item),
+        }
+    }
+
+    #[test]
+    fn late_rerank_follows_the_item_selected_while_waiting() {
+        let old = ["A", "B", "C"].map(file);
+        let new = ["C", "A", "B"].map(file);
+        // 快照到达时仍在默认首行，后台排序期间用户下移到 B。
+        let selected = selection_after_query(&old, Some(1), &new, true);
+        let Action::Open(item) = &selected_row(&new, selected, None).unwrap().action else {
+            panic!()
+        };
+        assert_eq!(item.id, std::path::Path::new("B"));
+        assert_eq!(selection_after_query(&old, Some(0), &new, false), Some(0));
+        // 下移再上移也是手动选择，不能把首行下标误当成默认选择。
+        assert_eq!(selection_after_query(&old, Some(0), &new, true), Some(1));
+    }
+
+    #[test]
+    fn late_rerank_disarms_enter_when_selected_item_leaves_top_twenty() {
+        let old = ["A", "B", "C"].map(file);
+        let new = (0..20).map(|i| file(&i.to_string())).collect::<Vec<_>>();
+        let selected = selection_after_query(&old, Some(1), &new, true);
+        assert_eq!(selected, None);
+        assert!(selected_row(&new, selected, None).is_none());
+        assert_eq!(selection_after_query(&new, None, &old, true), None);
+    }
+
     #[test]
     fn clipboard_refresh_preserves_full_value_or_disarms_enter() {
         let mut history = History::default();
@@ -585,18 +642,30 @@ mod refresh_tests {
         history.push(&format!("{prefix}B"));
         let old = rows(&history);
         history.push("unrelated");
-        assert_eq!(refreshed_selection(&old, Some(1), &rows(&history)), Some(1));
+        assert_eq!(
+            selection_after_query(&old, Some(1), &rows(&history), true),
+            Some(1)
+        );
         history.push("match new");
-        assert_eq!(refreshed_selection(&old, Some(1), &rows(&history)), Some(2));
+        assert_eq!(
+            selection_after_query(&old, Some(1), &rows(&history), true),
+            Some(2)
+        );
         history.push(&chosen);
         let reordered = rows(&history);
-        assert_eq!(refreshed_selection(&old, Some(1), &reordered), Some(0));
+        assert_eq!(
+            selection_after_query(&old, Some(1), &reordered, true),
+            Some(0)
+        );
         for n in 0..100 {
             history.push(&format!("match {n}"));
         }
         let after = rows(&history);
         assert!(selected_row(&reordered, Some(0), Some(&history)).is_none());
-        assert_eq!(refreshed_selection(&reordered, Some(0), &after), None);
-        assert_eq!(refreshed_selection(&after, None, &after), None);
+        assert_eq!(
+            selection_after_query(&reordered, Some(0), &after, false),
+            None
+        );
+        assert_eq!(selection_after_query(&after, None, &after, false), None);
     }
 }
