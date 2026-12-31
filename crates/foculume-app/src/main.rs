@@ -4,7 +4,7 @@ mod clipboard;
 mod input;
 use foculume_core::{History, Usage, calculate, preview};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,7 +52,8 @@ struct Panel {
     focus: FocusHandle,
     input: input::Input,
     results: Vec<Row>,
-    usage: Arc<Mutex<Usage>>,
+    usage: Arc<Usage>,
+    launches: mpsc::Sender<(std::path::PathBuf, u64)>,
     history: History,
     writes: std::sync::mpsc::Sender<clipboard::Write>,
     selected: Option<usize>,
@@ -95,22 +96,19 @@ impl Panel {
                         rows.push(Row::copy("计算", format!("= {value}"), value));
                     }
                     if let Some(index) = index {
-                        rows.extend(
-                            index
-                                .ranked(&query, 20, &usage.lock().unwrap(), now())
-                                .into_iter()
-                                .map(|(item, ranges)| Row {
-                                    label: if item.kind == Kind::App {
-                                        "应用"
-                                    } else {
-                                        "文件"
-                                    },
-                                    title: item.title.clone(),
-                                    subtitle: item.subtitle.clone(),
-                                    ranges,
-                                    action: Action::Open(item),
-                                }),
-                        );
+                        rows.extend(index.ranked(&query, 20, &usage, now()).into_iter().map(
+                            |(item, ranges)| Row {
+                                label: if item.kind == Kind::App {
+                                    "应用"
+                                } else {
+                                    "文件"
+                                },
+                                title: item.title.clone(),
+                                subtitle: item.subtitle.clone(),
+                                ranges,
+                                action: Action::Open(item),
+                            },
+                        ));
                     }
                     rows
                 })
@@ -184,7 +182,7 @@ impl Panel {
                     return;
                 };
                 self.error = None;
-                let usage = self.usage.clone();
+                let launches = self.launches.clone();
                 let writes = self.writes.clone();
                 cx.spawn_in(window, async move |panel, cx| {
                     let copying = matches!(item.action, Action::Copy(_));
@@ -196,8 +194,8 @@ impl Panel {
                                         return SystemLauncher.reveal(&item);
                                     }
                                     SystemLauncher.launch(&item)?;
-                                    if let Err(e) = usage.lock().unwrap().record(&item.id, now()) {
-                                        eprintln!("无法保存使用记录 {e}");
+                                    if launches.send((item.id, now())).is_err() {
+                                        eprintln!("使用记录线程已停止");
                                     }
                                     Ok(())
                                 })
@@ -436,7 +434,38 @@ fn main() {
                     }
                 })
                 .detach();
-                let usage = Arc::new(Mutex::new(Usage::system()));
+                let (launches, events) = mpsc::channel::<(std::path::PathBuf, u64)>();
+                let (updates, snapshots) = async_channel::bounded(1);
+                // 文件锁可能由另一个进程长期持有。单独串行写入，启动、隐藏和搜索都不等待锁。
+                std::thread::spawn(move || {
+                    let mut usage = Usage::system();
+                    while updates.send_blocking(Arc::new(usage.snapshot())).is_ok() {
+                        let Ok((id, time)) = events.recv() else { break };
+                        if let Err(e) = usage.record(&id, time) {
+                            eprintln!("无法保存使用记录 {e}");
+                        }
+                    }
+                });
+                cx.spawn(async move |panel, cx| {
+                    while let Ok(snapshot) = snapshots.recv().await {
+                        if panel
+                            .update(cx, |panel: &mut Panel, cx| {
+                                panel.usage = snapshot;
+                                if panel.index.is_some()
+                                    && panel.input.text.is_empty()
+                                    && panel.selected == Some(0)
+                                    && !panel.opening.active()
+                                {
+                                    panel.query(false, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 cx.spawn(async move |panel, cx| {
                     let index = cx
                         .background_executor()
@@ -452,7 +481,8 @@ fn main() {
                 .detach();
                 Panel {
                     focus,
-                    usage,
+                    usage: Arc::new(Usage::default()),
+                    launches,
                     writes,
                     history: History::default(),
                     input: input::Input::default(),

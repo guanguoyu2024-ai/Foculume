@@ -1,4 +1,5 @@
 use foculume_core::*;
+use std::path::Path;
 #[test]
 fn calculator_respects_precedence_and_rejects_invalid_input() {
     for (q, v) in [
@@ -70,7 +71,10 @@ fn ranking_and_unicode_highlights_survive_reload() {
         [0..3, 3..14, 14..17]
     );
     std::fs::write(&path, "{").unwrap();
-    assert_eq!(Usage::load(path).score(&b.id, 100), 0);
+    let mut recovered = Usage::load(path.clone());
+    assert_eq!(recovered.score(&b.id, 100), 0);
+    recovered.record(&a.id, 100).unwrap();
+    assert_eq!(Usage::load(path).score(&a.id, 100), 1_000_000);
 }
 #[test]
 fn reveal_preserves_paths_as_distinct_arguments() {
@@ -93,7 +97,7 @@ fn reveal_preserves_paths_as_distinct_arguments() {
 #[cfg(any(unix, windows))]
 #[test]
 fn non_unicode_launch_does_not_poison_existing_or_future_records() {
-    use std::{ffi::OsString, path::Path};
+    use std::ffi::OsString;
     #[cfg(unix)]
     let invalid = {
         use std::os::unix::ffi::OsStringExt;
@@ -111,6 +115,7 @@ fn non_unicode_launch_does_not_poison_existing_or_future_records() {
     usage.record(Path::new(&invalid), 100).unwrap();
     assert!(usage.score(Path::new(&invalid), 100) > 0);
     usage.record(Path::new("new"), 100).unwrap();
+    assert!(usage.score(Path::new(&invalid), 100) > 0);
     let loaded = Usage::load(path);
     assert_eq!(loaded.score(Path::new("new"), 100), 1_000_000);
     assert_eq!(loaded.score(Path::new("old"), 100), 2_000_000);
@@ -127,4 +132,165 @@ fn recording_replaces_the_file_without_mutating_an_existing_snapshot() {
         .record(std::path::Path::new("first"), 100)
         .unwrap();
     assert_eq!(std::fs::read(snapshot).unwrap(), b"{}");
+}
+
+#[cfg(windows)]
+#[test]
+fn usage_reloads_after_sharing_violation_at_startup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    Usage::load(path.clone())
+        .record(Path::new("a"), 100)
+        .unwrap();
+    let exclusive = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));
+    let mut second = Usage::load(path.clone());
+    drop(exclusive);
+    second.record(Path::new("b"), 100).unwrap();
+    let saved = Usage::load(path);
+    assert_eq!(saved.score(Path::new("a"), 100), 1_000_000);
+    assert_eq!(saved.score(Path::new("b"), 100), 1_000_000);
+}
+
+#[cfg(windows)]
+#[test]
+fn usage_read_error_prevents_replacement_even_when_delete_is_shared() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let mut writer = Usage::load(path.clone());
+    std::fs::write(&path, br#"{"old":[2,100]}"#).unwrap();
+    // 只允许删除和改名，确保失败来自锁内重读，而非替换碰巧也被阻止。
+    let guard = std::fs::File::options()
+        .read(true)
+        .share_mode(4)
+        .open(&path)
+        .unwrap();
+    assert_eq!(
+        writer
+            .record(Path::new("new"), 100)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(32)
+    );
+    drop(guard);
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"old":[2,100]}"#);
+    writer.record(Path::new("next"), 100).unwrap();
+    let reloaded = Usage::load(path);
+    assert_eq!(reloaded.score(Path::new("old"), 100), 2_000_000);
+    assert_eq!(reloaded.score(Path::new("new"), 100), 1_000_000);
+    assert_eq!(reloaded.score(Path::new("next"), 100), 1_000_000);
+}
+
+#[test]
+fn usage_stale_snapshots_merge_each_launch_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let mut first = Usage::load(path.clone());
+    let mut second = Usage::load(path.clone());
+    first.record(Path::new("a"), 100).unwrap();
+    second.record(Path::new("b"), 100).unwrap();
+    assert_eq!(
+        Usage::load(path.clone()).score(Path::new("a"), 100),
+        1_000_000
+    );
+    first.record(Path::new("b"), 200).unwrap();
+    second.record(Path::new("b"), 100).unwrap();
+    let saved = Usage::load(path);
+    assert_eq!(saved.score(Path::new("a"), 100), 1_000_000);
+    assert_eq!(saved.score(Path::new("b"), 200), 3_000_000);
+}
+
+#[test]
+fn usage_failed_read_is_retried_without_replaying_committed_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let mut writer = Usage::load(path.clone());
+    writer.record(Path::new("shared"), 100).unwrap();
+    // 目录占位可跨平台稳定触发读取错误，不能按空文件覆盖。
+    let saved = dir.path().join("original");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(writer.record(Path::new("shared"), 200).is_err());
+    assert_eq!(writer.score(Path::new("shared"), 200), 2_000_000);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    Usage::load(path.clone())
+        .record(Path::new("other"), 200)
+        .unwrap();
+    writer.record(Path::new("shared"), 200).unwrap();
+    writer.record(Path::new("next"), 200).unwrap();
+    let loaded = Usage::load(path);
+    assert_eq!(loaded.score(Path::new("other"), 200), 1_000_000);
+    assert_eq!(loaded.score(Path::new("shared"), 200), 3_000_000);
+    assert_eq!(loaded.score(Path::new("next"), 200), 1_000_000);
+}
+
+#[test]
+fn usage_parallel_writers_preserve_shared_and_distinct_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for name in ["a", "b", "c", "d"] {
+            let mut writer = Usage::load(path.clone());
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                writer.record(Path::new(name), 100).unwrap();
+                writer.record(Path::new("shared"), 100).unwrap();
+            });
+        }
+    });
+    let saved = Usage::load(path);
+    assert_eq!(saved.score(Path::new("shared"), 100), 4_000_000);
+    for name in ["a", "b", "c", "d"] {
+        assert_eq!(saved.score(Path::new(name), 100), 1_000_000);
+    }
+}
+
+#[test]
+fn usage_writers_across_processes() {
+    const TARGET: &str = "FOCULUME_TEST_USAGE_DIR";
+    if let Some(dir) = std::env::var_os(TARGET) {
+        let mut writer = Usage::load(Path::new(&dir).join("usage.json"));
+        for _ in 0..5 {
+            writer.record(Path::new("shared"), 100).unwrap();
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut children: Vec<_> = (0..3)
+        .map(|_| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "usage_writers_across_processes"])
+                .env(TARGET, dir.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in &mut children {
+        assert!(child.wait().unwrap().success());
+    }
+    let saved = Usage::load(dir.path().join("usage.json"));
+    assert_eq!(saved.score(Path::new("shared"), 100), 15_000_000);
+}
+
+#[test]
+fn usage_search_snapshot_stays_in_memory_and_does_not_replay_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let mut writer = Usage::load(path.clone());
+    writer.record(Path::new("a"), 100).unwrap();
+    let mut snapshot = writer.snapshot();
+    writer.record(Path::new("a"), 100).unwrap();
+    assert_eq!(snapshot.score(Path::new("a"), 100), 1_000_000);
+    snapshot.record(Path::new("b"), 100).unwrap();
+    assert_eq!(Usage::load(path).score(Path::new("b"), 100), 0);
 }
