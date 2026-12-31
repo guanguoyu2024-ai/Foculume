@@ -16,8 +16,8 @@ impl Default for Scope {
         Self {
             roots: [
                 dirs::desktop_dir(),
-                dirs::document_dir(),
                 dirs::download_dir(),
+                dirs::document_dir(),
             ]
             .into_iter()
             .flatten()
@@ -31,9 +31,10 @@ impl Default for Scope {
 impl Scope {
     pub fn files(&self) -> Vec<SearchItem> {
         let mut seen = HashSet::new();
-        self.roots
+        let mut walks: Vec<_> = self
+            .roots
             .iter()
-            .flat_map(|root| {
+            .map(|root| {
                 WalkDir::new(root)
                     .follow_root_links(false)
                     .max_depth(self.depth)
@@ -42,21 +43,48 @@ impl Scope {
                         !e.file_type().is_dir()
                             || !matches!(
                                 e.file_name().to_str(),
-                                Some(".git" | "node_modules" | "target" | ".svn" | ".hg")
+                                Some(
+                                    ".git"
+                                        | "node_modules"
+                                        | "target"
+                                        | ".svn"
+                                        | ".hg"
+                                        | ".cache"
+                                        | "__pycache__"
+                                        | ".venv"
+                                        | "venv"
+                                        | "dist"
+                                        | "build"
+                                        | ".next"
+                                        | ".nuxt"
+                                        | "coverage"
+                                )
                             )
                     })
                     .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_file())
             })
-            .filter(|e| e.file_type().is_file() && seen.insert(e.path().to_owned()))
-            .take(self.limit)
-            .map(|e| {
-                SearchItem::new(
-                    Kind::File,
-                    e.file_name().to_string_lossy().into_owned(),
-                    e.into_path(),
-                )
-            })
-            .collect()
+            .collect();
+        let mut files = Vec::new();
+        // 保留每个迭代器的进度，第二轮只把空闲名额分给仍有文件的根目录。
+        let quota = self.limit / walks.len().max(1);
+        for budget in [quota, self.limit] {
+            for walk in &mut walks {
+                let remaining = budget.min(self.limit - files.len());
+                files.extend(
+                    walk.filter(|e| seen.insert(e.path().to_owned()))
+                        .take(remaining)
+                        .map(|e| {
+                            SearchItem::new(
+                                Kind::File,
+                                e.file_name().to_string_lossy().into_owned(),
+                                e.into_path(),
+                            )
+                        }),
+                );
+            }
+        }
+        files
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,124 +266,104 @@ fn merge_packages<'a>(
     }
 }
 
-#[cfg(windows)]
-pub(super) fn packages(mut items: Vec<SearchItem>) -> Vec<SearchItem> {
-    use std::os::windows::process::CommandExt;
-    // Shell COM 在独立进程中枚举，避免干扰 GPUI 的 COM 单元。脚本固定，名称和 ID 只作为 JSON 数据读取。
-    const SCRIPT: &str = r#"
-[Console]::OutputEncoding=[Text.Encoding]::UTF8
-$ErrorActionPreference='Stop'
-$apps=(New-Object -ComObject Shell.Application).Namespace('shell:AppsFolder').Items()
-ConvertTo-Json -Compress -InputObject @($apps | Where-Object Path -match '!' | Select-Object Name,Path)
-"#;
-    let mut command = std::process::Command::new("powershell.exe");
-    command
-        .creation_flags(0x08000000)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
-    if let Err(err) = bounded_output(&mut command, std::time::Duration::from_secs(8))
-        .and_then(|bytes| read_packages(&mut items, &bytes).map_err(std::io::Error::other))
-    {
-        eprintln!("无法枚举 AppsFolder：{err}");
-    }
-    items
-}
-
 #[cfg(any(windows, test))]
-fn read_packages(items: &mut Vec<SearchItem>, bytes: &[u8]) -> serde_json::Result<()> {
-    type Entry = std::collections::HashMap<String, Option<String>>;
-    let entries = serde_json::from_slice::<Vec<Option<Entry>>>(bytes)?;
-    merge_packages(
-        items,
-        entries
-            .iter()
-            .flatten()
-            .filter_map(|e| Some((e.get("Name")?.as_deref()?, e.get("Path")?.as_deref()?))),
-    );
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn bounded_output(
-    cmd: &mut std::process::Command,
+fn bounded_packages(
     timeout: std::time::Duration,
-) -> std::io::Result<Vec<u8>> {
-    use std::{
-        io::{self, Read},
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let start = Instant::now();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    // 两条管道必须并发排空，否则输出超过管道容量时子进程无法退出。
-    let output = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    enumerate: impl FnOnce() -> Vec<SearchItem> + Send + 'static,
+) -> Vec<SearchItem> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(enumerate());
     });
-    let errors = thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if output.is_finished() && errors.is_finished() => {
-                if !status.success() {
-                    return Err(io::Error::other(status.to_string()));
-                }
-                errors
-                    .join()
-                    .map_err(|_| io::Error::other("读取标准错误失败"))??;
-                return output
-                    .join()
-                    .map_err(|_| io::Error::other("读取应用列表失败"))?;
-            }
-            Ok(_) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
-            result => {
-                // 异常扩展可能让后代进程持有管道，超时后只回收直接子进程，不能无限等待读线程。
-                let _ = child.kill();
-                child.wait()?;
-                return Err(result.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "AppsFolder 枚举超时")
-                }));
-            }
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub(super) fn packages() -> Vec<SearchItem> {
+    // Shell 扩展可能挂起，独立 STA 不占用界面线程，调用方只等待有限时间。
+    bounded_packages(std::time::Duration::from_secs(3), || {
+        enumerate_packages().unwrap_or_default()
+    })
+}
+
+#[cfg(windows)]
+fn enumerate_packages() -> windows::core::Result<Vec<SearchItem>> {
+    use windows::{
+        Win32::{
+            Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+            System::Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            },
+            UI::Shell::{
+                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+                KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
+            },
+        },
+        core::{Interface, PWSTR},
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
         }
     }
+    unsafe fn take_string(value: PWSTR) -> Option<String> {
+        // 两个 Shell 接口均转交 CoTaskMem 所有权，转换失败也需释放。
+        if value.is_null() {
+            return None;
+        }
+        unsafe {
+            let text = value.to_string().ok();
+            CoTaskMemFree(Some(value.0.cast()));
+            text
+        }
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = Apartment;
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let entries: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let mut rows = Vec::new();
+        loop {
+            let mut slot = [None];
+            entries.Next(&mut slot, None)?;
+            let [Some(item)] = slot else { break };
+            let Ok(item) = item.cast::<IShellItem2>() else {
+                continue;
+            };
+            if let Ok(raw) = item.GetString(&PKEY_AppUserModel_ID)
+                && let Some(id) = take_string(raw)
+                && crate::launch::is_valid_aumid(&id)
+                && let Ok(raw) = item.GetDisplayName(SIGDN_NORMALDISPLAY)
+                && let Some(name) = take_string(raw)
+            {
+                rows.push((name, id));
+            }
+        }
+        let mut apps = Vec::new();
+        merge_packages(
+            &mut apps,
+            rows.iter().map(|(name, id)| (name.as_str(), id.as_str())),
+        );
+        Ok(apps)
+    }
 }
+
 #[test]
 fn hung_enumeration_times_out() {
-    use std::{
-        process::Command,
-        time::{Duration, Instant},
-    };
-    #[cfg(windows)]
-    let mut cmd = Command::new("powershell.exe");
-    #[cfg(windows)]
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 2"]);
-    #[cfg(not(windows))]
-    let mut cmd = Command::new("sleep");
-    #[cfg(not(windows))]
-    cmd.arg("2");
-    let start = Instant::now();
-    assert_eq!(
-        bounded_output(&mut cmd, Duration::from_millis(100))
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::TimedOut
-    );
-    assert!(start.elapsed() < Duration::from_secs(2));
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let items = bounded_packages(Duration::from_millis(20), move || {
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        vec![SearchItem::new(Kind::App, "late".into(), "late".into())]
+    });
+    assert!(items.is_empty());
+    tx.send(()).unwrap();
 }
 #[test]
 fn corrupt_rows_do_not_hide_valid_packages() {
     let mut items = vec![];
-    let bytes = br#"[
-        null, {"Name":null,"Path":"a!b"}, {"Name":"  ","Path":"a!b"},
-        {"Name":"bad","Path":null}, {"Name":"bad","Path":" "},
-        {"Name":"Valid","Path":"a!b"}
-    ]"#;
-    read_packages(&mut items, bytes).unwrap();
+    merge_packages(&mut items, [("  ", "a!b"), ("bad", " "), ("Valid", "a!b")]);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title, "Valid");
 }
@@ -385,4 +393,57 @@ fn invalid_ids_are_rejected_before_launch() {
             std::io::ErrorKind::InvalidInput
         );
     }
+}
+
+#[test]
+fn roots_share_quota_and_reuse_spare_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots: Vec<_> = ["large", "downloads", "empty"]
+        .map(|s| dir.path().join(s))
+        .into();
+    for root in &roots {
+        std::fs::create_dir(root).unwrap();
+    }
+    for n in 0..20 {
+        std::fs::write(roots[0].join(n.to_string()), []).unwrap();
+    }
+    let wanted = roots[1].join("recent");
+    std::fs::write(&wanted, []).unwrap();
+    let files = Scope {
+        roots,
+        depth: 2,
+        limit: 6,
+    }
+    .files();
+    assert_eq!(files.len(), 6);
+    assert!(files.iter().any(|i| i.id == wanted));
+}
+
+#[test]
+fn filters_noise_directories_only() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        ".cache",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "coverage",
+    ] {
+        let sub = dir.path().join(name);
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("noise"), []).unwrap();
+    }
+    std::fs::write(dir.path().join("keep"), []).unwrap();
+    let files = Scope {
+        roots: vec![dir.path().into()],
+        depth: 2,
+        limit: 50,
+    }
+    .files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].title, "keep");
 }

@@ -238,6 +238,34 @@ struct Panel {
     hidden: bool,
     search_debounce: Option<Task<()>>,
 }
+enum QueryTiming {
+    Immediate,
+    Debounced,
+}
+fn index_query(first: bool, input: &str, mode: Mode, opening: bool) -> Option<QueryTiming> {
+    if opening || clipboard_query(input, mode) {
+        return None;
+    }
+    Some(if first {
+        QueryTiming::Immediate
+    } else {
+        QueryTiming::Debounced
+    })
+}
+fn schedule_query<T, F: FnOnce()>(
+    pending: &mut Option<T>,
+    timing: QueryTiming,
+    deliver: F,
+    delay: impl FnOnce(F) -> T,
+) {
+    match timing {
+        QueryTiming::Immediate => {
+            *pending = None;
+            deliver();
+        }
+        QueryTiming::Debounced => restart_debounce(pending, || delay(deliver)),
+    }
+}
 fn restart_debounce<T>(pending: &mut Option<T>, spawn: impl FnOnce() -> T) {
     // 先丢弃旧 Task，避免新计时器开始时旧任务仍在等待。
     *pending = None;
@@ -278,6 +306,9 @@ impl Panel {
     }
 
     fn query(&mut self, cx: &mut Context<Self>) {
+        self.dispatch(QueryTiming::Debounced, cx);
+    }
+    fn dispatch(&mut self, timing: QueryTiming, cx: &mut Context<Self>) {
         if self.hidden {
             return;
         }
@@ -331,14 +362,19 @@ impl Panel {
         let jobs = self.jobs.clone();
         let generation = self.epoch.clone();
         // 连续编辑（包括删空）只保留最后一次计时，代次同时拦截已在执行的旧查询。
-        restart_debounce(&mut self.search_debounce, || {
-            cx.spawn(async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-                deliver_current(&generation, id, &jobs, job);
-            })
-        });
+        schedule_query(
+            &mut self.search_debounce,
+            timing,
+            move || deliver_current(&generation, id, &jobs, job),
+            |deliver| {
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    deliver();
+                })
+            },
+        );
     }
     fn cycle(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.switch(
@@ -1036,17 +1072,32 @@ fn main() {
                     }
                 })
                 .detach();
+                let (updates, indices) = async_channel::unbounded();
+                std::thread::spawn(move || {
+                    Index::progressive(|index| {
+                        let _ = updates.send_blocking(index);
+                    })
+                });
                 cx.spawn(async move |panel, cx| {
-                    let index = cx
-                        .background_executor()
-                        .spawn(async { Index::system() })
-                        .await;
-                    let _ = panel.update(cx, |panel: &mut Panel, cx| {
-                        panel.index = Some(index);
-                        if !panel.opening.active() && !clipboard_query(&panel.last, panel.mode) {
-                            panel.query(cx);
+                    while let Ok(index) = indices.recv().await {
+                        if panel
+                            .update(cx, |panel: &mut Panel, cx| {
+                                let first = panel.index.replace(index).is_none();
+                                // 只重查当前输入，不调用会重置选择、动画和输入状态的 refresh。
+                                if let Some(timing) = index_query(
+                                    first,
+                                    &panel.last,
+                                    panel.mode,
+                                    panel.opening.active(),
+                                ) {
+                                    panel.dispatch(timing, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
                         }
-                    });
+                    }
                 })
                 .detach();
                 let (jobs, rx) = async_channel::bounded::<Job>(1);
@@ -1507,4 +1558,34 @@ fn debounce_only_delivers_latest() {
     }
     assert_eq!(rx.try_recv(), Ok(3));
     assert!(rx.is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn first_index_bypasses_debounce() {
+    let (tx, rx) = async_channel::bounded(1);
+    let mut timer = Some(1);
+    schedule_query(
+        &mut timer,
+        QueryTiming::Immediate,
+        || deliver_current(&AtomicU64::new(1), 1, &tx, 42),
+        |_| panic!("unexpected delay"),
+    );
+    assert!(timer.is_none());
+    assert_eq!(rx.try_recv(), Ok(42));
+}
+
+#[::core::prelude::v1::test]
+fn snapshot_refresh_uses_current_input_and_skips_clipboard() {
+    let input = String::from("file report");
+    assert!(matches!(
+        index_query(false, &input, Mode::All, false),
+        Some(QueryTiming::Debounced)
+    ));
+    assert_eq!(parse(&input, Mode::All), (Mode::Files, "report"));
+    assert!(index_query(true, "cb hello", Mode::All, false).is_none());
+    assert!(index_query(false, &input, Mode::All, true).is_none());
+    assert!(matches!(
+        index_query(true, &input, Mode::All, false),
+        Some(QueryTiming::Immediate)
+    ));
 }

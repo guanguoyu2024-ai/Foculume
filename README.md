@@ -6,7 +6,7 @@
 
 极速、极简的跨平台本地文件与应用聚焦搜索工具（纯 Rust 原生 GUI，琥珀暖光金深色主题）。
 
-Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。Tab 或点击徽标向前切换，Shift+Tab 反向切换。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
+Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。Tab 或点击徽标向前切换，Shift+Tab 反向切换。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过独立 STA 线程上的原生 COM 接口枚举 AppsFolder，包应用不支持定位目录。
 
 ## 下载与发布
 
@@ -68,17 +68,18 @@ Foculume/                                         # 跨平台本地搜索工具
 │   │       │   ├── state.rs                      # 单行编辑、双向选区与预编辑事务
 │   │       │   ├── undo.rs                       # 限长历史、合并连续编辑和重做
 │   │       │   └── word.rs                       # 词边界与 UTF-8、UTF-16 偏移转换
-│   │       ├── main.rs                           # 管理窗口、分类、可取消查询与热键、结果选择与刷新、暖金主题界面，后台记录启动事件
+│   │       ├── main.rs                           # 管理分阶段索引刷新、窗口、分类、可取消查询与热键、结果选择与刷新、暖金主题界面，后台记录启动事件
 │   │       ├── opening.rs                        # 隔离异步请求并测试过期回调
 │   │       ├── theme.rs                          # 统一管理琥珀暖光金深色语义色板与徽标样式
 │   │       └── tray.rs                           # 生成方案 A 风格 32×32 托盘图标与菜单，转发显示与退出事件
 │   └── foculume-core/                            # 无 GUI 依赖的核心引擎
-│       ├── Cargo.toml                            # 声明索引、启动和存储依赖
+│       ├── Cargo.toml                            # 声明索引、启动、存储与 Windows Shell 依赖
 │       ├── src/                                  # 核心功能模块
+│       │   ├── cache.rs                          # 校验、读取和原子替换本地索引快照
 │       │   ├── calculator.rs                     # 解析数学表达式并格式化结果
-│       │   ├── discovery.rs                      # 合并 Windows 包应用，发现各平台应用和指定范围内的文件
+│       │   ├── discovery.rs                      # 枚举桌面与 Windows 包应用，按根目录配额扫描文件
 │       │   ├── history.rs                        # 管理内存剪贴板历史、摘要与检索
-│       │   ├── index.rs                          # 预排分类快照、相对路径匹配、定容 Top-K 与高亮
+│       │   ├── index.rs                          # 分阶段发布与原子替换分类快照、相对路径匹配、定容 Top-K 与高亮
 │       │   ├── launch.rs                         # 启动实体和虚拟条目或在文件管理器中定位
 │       │   ├── lib.rs                            # 定义搜索条目与公开核心接口
 │       │   └── usage.rs                          # 跨进程合并使用增量、原子保存并计算衰减分数
@@ -94,7 +95,8 @@ Foculume/                                         # 跨平台本地搜索工具
             ├── 2026-12-31-phase4-icon-and-theme.md # 第四阶段品牌图标资产与琥珀暖光金主题计划
             ├── 2026-12-31-phase5-desktop-ux-fixes.md # 第五阶段桌面搜索、定位与输入体验修复计划
             ├── 2026-12-31-phase6-navigation-and-shortcuts.md # 第六阶段列表导航与模式快捷键计划
-            └── 2026-12-31-phase7-text-input-architecture.md # 第七阶段输入框架构计划
+            ├── 2026-12-31-phase7-text-input-architecture.md # 第七阶段输入框架构计划
+            └── 2027-01-01-phase8-part1-startup-acceleration.md # 第八阶段冷启动与索引刷新计划
 ```
 
 ## 剪贴板与隐私
@@ -104,6 +106,8 @@ Foculume/                                         # 跨平台本地搜索工具
 - 仅在内存中保留最近 100 条非空白文本，超过 64 KiB 的单条不收录。退出应用清空历史，隐藏窗口或清空系统剪贴板不会清除已收录的条目。
 - Windows 跳过带 `ExcludeClipboardContentFromMonitorProcessing` 标记的快照，检查或读取失败时也跳过。此规则不会追溯删除此前未标记的同文条目。其他平台未检查此标记。未标记的密码和令牌仍可能被记录，处理敏感信息前请退出应用。
 - Linux 剪贴板依赖 X11 或可用的 XWayland 桥接。纯 Wayland 无 X11 时无法采样历史或复制历史和计算结果，搜索与计算仍可用。
+
+应用在系统缓存目录（不可用时使用本地数据目录）的 `Foculume/index-v1.bin` 保存根目录、标题、标识和启动目标，不保存文件内容。启动时先显示上次索引，后台扫描完成前可能出现已删除的条目。退出后可删除该文件，下次启动会重新扫描。
 
 成功打开的条目路径、使用次数和时间另存于本地数据目录的 `Foculume/usage.json`。无法编码为 Unicode 的路径仅在本次运行计分。
 
