@@ -1,0 +1,332 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod input;
+mod opening;
+
+use foculume_core::{Index, Kind, Launcher, SearchItem, SystemLauncher};
+use global_hotkey::{
+    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    hotkey::{Code, HotKey, Modifiers},
+};
+use gpui::{prelude::*, *};
+
+struct Panel {
+    focus: FocusHandle,
+    input: input::Input,
+    results: Vec<SearchItem>,
+    selected: usize,
+    index: Option<Index>,
+    pending: Option<Task<()>>,
+    opening: opening::Opening,
+    error: Option<String>,
+    shortcut: bool,
+}
+
+impl Panel {
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.opening.invalidate();
+        self.selected = 0;
+        self.error = None;
+        self.results.clear();
+        cx.notify();
+        let Some(index) = self.index.clone() else {
+            return;
+        };
+        let query = self.input.text.clone();
+        // 每次替换任务都会取消旧响应，避免慢查询覆盖新输入。
+        self.pending = Some(cx.spawn(async move |panel, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { index.top(&query) })
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.results = results;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input = Default::default();
+        self.search(cx);
+        // 热键冲突时保留任务栏恢复入口。
+        if !self.shortcut {
+            window.minimize_window();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        cx.hide();
+        #[cfg(target_os = "windows")]
+        if !show_native(window, false) {
+            window.minimize_window();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        window.minimize_window();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.marked.is_some() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "up" => self.selected = self.selected.saturating_sub(1),
+            "down" => self.selected = (self.selected + 1).min(self.results.len().saturating_sub(1)),
+            "backspace" => {
+                self.input.backspace();
+                self.search(cx);
+            }
+            "escape" if self.input.text.is_empty() => self.hide(window, cx),
+            "escape" => {
+                self.input = Default::default();
+                self.search(cx);
+            }
+            "enter" if !event.is_held => {
+                let Some(item) = self.results.get(self.selected).cloned() else {
+                    return;
+                };
+                let Some(id) = self.opening.begin() else {
+                    return;
+                };
+                self.error = None;
+                cx.spawn_in(window, async move |panel, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { SystemLauncher.launch(&item) })
+                        .await;
+                    let _ = panel.update_in(cx, |panel, window, cx| {
+                        let Some(result) = panel.opening.finish(id, result) else {
+                            return;
+                        };
+                        match result {
+                            Ok(()) => panel.hide(window, cx),
+                            Err(e) => panel.error = Some(format!("无法打开 · {e}")),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+fn should_hide(window: &Window) -> bool {
+    // Windows 隐藏后 GPUI 的激活标记可能仍为真，下一次快捷键必须能恢复窗口。
+    #[cfg(windows)]
+    if let Some(hwnd) = native_handle(window) {
+        // 在当前窗口所属 UI 线程同步读取可见性，不跨回调保存句柄。
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool() {
+            return false;
+        }
+    }
+    window.is_window_active()
+}
+
+#[cfg(windows)]
+fn show_native(window: &Window, visible: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+    let Some(hwnd) = native_handle(window) else {
+        return false;
+    };
+    // GPUI 0.2.2 在 Windows 的 App::hide 为空实现，关闭最后一个窗口则会退出消息循环。
+    // HWND 来自当前仍存活的窗口，仅在 UI 线程发出异步显示请求。
+    unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE }).as_bool() }
+}
+
+impl Render for Panel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hint = if !self.shortcut {
+            "Alt+Space 不可用 · 最小化后从任务栏恢复"
+        } else {
+            "↑ ↓ 选择     Enter 打开     Esc 清空或隐藏"
+        };
+        let status = if self.index.is_none() {
+            "正在建立索引…"
+        } else if self.opening.active() {
+            "正在打开…"
+        } else if self.results.is_empty() {
+            "未找到匹配项"
+        } else {
+            ""
+        };
+        let start = self.selected.saturating_sub(6);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .bg(rgb(0x171b23))
+            .text_color(rgb(0xf5f7fa))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(
+                div()
+                    .relative()
+                    .h(px(54.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .text_xl()
+                    .overflow_hidden()
+                    .child(self.input_element(cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(self.error.clone().unwrap_or_else(|| status.into()))
+                    .children(self.results.iter().enumerate().skip(start).take(7).map(
+                        |(i, item)| {
+                            let app = item.kind == Kind::App;
+                            let path = item
+                                .subtitle
+                                .chars()
+                                .rev()
+                                .take(38)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<String>();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3()
+                                .h(px(44.))
+                                .rounded_md()
+                                .when(i == self.selected, |d| d.bg(rgb(0x314769)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(if app { 0x7fe4cd } else { 0xaac6ff }))
+                                        .child(if app { "应用" } else { "文件" }),
+                                )
+                                .child(div().flex_1().truncate().child(item.title.clone()))
+                                .child(
+                                    div()
+                                        .max_w(px(300.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(0xb4c0d1))
+                                        .child(path),
+                                )
+                        },
+                    )),
+            )
+            .child(div().px_3().text_xs().text_color(rgb(0xb4c0d1)).child(hint))
+    }
+}
+
+fn main() {
+    Application::new().run(|cx| {
+        let key = HotKey::new(Some(Modifiers::ALT), Code::Space);
+        // X11 后端在 Wayland 会话可能收不到事件，保留最小化恢复入口。
+        let manager = if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            Err("Wayland".to_string())
+        } else {
+            GlobalHotKeyManager::new()
+                .and_then(|m| {
+                    m.register(key)?;
+                    Ok(m)
+                })
+                .map_err(|e| e.to_string())
+        };
+        let shortcut = manager.is_ok();
+        if let Err(e) = &manager {
+            eprintln!("Alt+Space 注册失败：{e}");
+        }
+        let bounds = Bounds::centered(None, size(px(660.), px(440.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: if shortcut {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
+            is_resizable: false,
+            ..Default::default()
+        };
+        let handle = cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus);
+                cx.spawn(async move |panel, cx| {
+                    let index = cx
+                        .background_executor()
+                        .spawn(async { Index::system() })
+                        .await;
+                    let _ = panel.update(cx, |panel: &mut Panel, cx| {
+                        panel.index = Some(index);
+                        panel.search(cx);
+                    });
+                })
+                .detach();
+                Panel {
+                    focus,
+                    input: input::Input::default(),
+                    results: Vec::new(),
+                    selected: 0,
+                    index: None,
+                    pending: None,
+                    opening: opening::Opening::default(),
+                    error: None,
+                    shortcut,
+                }
+            })
+        });
+        let handle = match handle {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("无法创建搜索窗：{e}");
+                cx.quit();
+                return;
+            }
+        };
+        cx.activate(true);
+        if let Ok(manager) = manager {
+            let (tx, rx) = async_channel::unbounded();
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                if event.id == key.id() && event.state == HotKeyState::Pressed {
+                    let _ = tx.try_send(());
+                }
+            }));
+            cx.spawn(async move |cx| {
+                let _manager = manager;
+                while rx.recv().await.is_ok() {
+                    if handle
+                        .update(cx, |panel, window, cx| {
+                            if should_hide(window) {
+                                panel.hide(window, cx);
+                            } else {
+                                #[cfg(target_os = "windows")]
+                                show_native(window, true);
+                                cx.activate(true);
+                                window.activate_window();
+                                window.focus(&panel.focus);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+    });
+}
