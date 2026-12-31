@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/foculume-icon.png" alt="Foculume 应用图标" width="96" height="96" />
+</p>
+
 # Foculume
 
-极速、极简的跨平台本地文件与应用聚焦搜索工具（纯 Rust 原生 GUI）。
+极速、极简的跨平台本地文件与应用聚焦搜索工具（纯 Rust 原生 GUI，琥珀暖光金深色主题）。
 
 Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
 
@@ -18,7 +22,11 @@ Foculume/                                         # 跨平台本地搜索工具
 ├── Cargo.toml                                    # 定义工作区、开发配置和依赖补丁
 ├── LICENSE-APACHE                                # Apache License 2.0 全文
 ├── LICENSE-MIT                                   # MIT 许可证全文
-├── README.md                                     # 项目介绍与包目录职责图
+├── README.md                                     # 项目介绍、品牌图标与包目录职责图
+├── assets/                                       # 品牌图标静态资产
+│   ├── foculume-icon.png                         # 512×512 透明圆角高清品牌图标
+│   ├── foculume-icon.svg                         # 方案 A（聚焦光环 + 几何字母 F）矢量源图
+│   └── foculume.ico                              # 包含 16–256px 的多尺寸 Windows 应用图标
 ├── compat/                                       # 第三方依赖兼容层
 │   └── xattr/                                    # Unix 扩展属性兼容包
 │       ├── Cargo.toml                            # 声明旧版接口与新版依赖
@@ -26,13 +34,15 @@ Foculume/                                         # 跨平台本地搜索工具
 │           └── lib.rs                            # 向 zed-async-tar 转发扩展属性写入接口
 ├── crates/                                       # Rust 工作区成员
 │   ├── foculume-app/                             # 原生桌面应用
-│   │   ├── Cargo.toml                            # 声明 GPUI、热键、剪贴板、托盘和 Linux GTK 依赖
+│   │   ├── Cargo.toml                            # 声明 GPUI、热键、剪贴板、托盘、Windows 图标嵌入与 Linux GTK 依赖
+│   │   ├── build.rs                              # Windows 构建期将多尺寸图标嵌入可执行文件资源
 │   │   └── src/                                  # 桌面交互模块
 │   │       ├── clipboard.rs                      # 采样剪贴板、核验 Windows 排除标记并串行写回
-│   │       ├── input.rs                          # 全选复制、文本编辑、输入法组合与光标定位
-│   │       ├── main.rs                           # 管理窗口、分类、可取消查询与热键、结果选择与刷新，后台记录启动事件
+│   │       ├── input.rs                          # 全选复制、文本编辑、输入法组合与暖金光标选区绘制
+│   │       ├── main.rs                           # 管理窗口、分类、可取消查询与热键、暖金主题界面与启动事件记录
 │   │       ├── opening.rs                        # 隔离异步请求并测试过期回调
-│   │       └── tray.rs                           # 创建托盘和菜单，转发显示与退出事件
+│   │       ├── theme.rs                          # 统一管理琥珀暖光金深色语义色板与徽标样式
+│   │       └── tray.rs                           # 生成方案 A 风格 32×32 托盘图标与菜单，转发显示与退出事件
 │   └── foculume-core/                            # 无 GUI 依赖的核心引擎
 │       ├── Cargo.toml                            # 声明索引、启动和存储依赖
 │       ├── src/                                  # 核心功能模块
@@ -51,7 +61,8 @@ Foculume/                                         # 跨平台本地搜索工具
         └── plans/                                # 分阶段实施计划
             ├── 2026-12-31-phase1-mvp.md          # 第一阶段最小可用版本计划
             ├── 2026-12-31-phase2-experience-and-tools.md # 第二阶段体验升级、工具与验收计划
-            └── 2026-12-31-phase3-bugfix-and-ux.md # 第三阶段卡顿、漏索与交互升级计划
+            ├── 2026-12-31-phase3-bugfix-and-ux.md # 第三阶段卡顿、漏索与交互升级计划
+            └── 2026-12-31-phase4-icon-and-theme.md # 第四阶段品牌图标资产与琥珀暖光金主题计划
 ```
 
 ## 剪贴板与隐私
