@@ -6,7 +6,7 @@
 
 极速、极简的跨平台本地文件与应用聚焦搜索工具（纯 Rust 原生 GUI，琥珀暖光金深色主题）。
 
-Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
+Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。Tab 或点击徽标向前切换，Shift+Tab 反向切换。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
 
 ## 下载与发布
 
@@ -74,7 +74,8 @@ Foculume/                                         # 跨平台本地搜索工具
             ├── 2026-12-31-phase2-experience-and-tools.md # 第二阶段体验升级、工具与验收计划
             ├── 2026-12-31-phase3-bugfix-and-ux.md # 第三阶段卡顿、漏索与交互升级计划
             ├── 2026-12-31-phase4-icon-and-theme.md # 第四阶段品牌图标资产与琥珀暖光金主题计划
-            └── 2026-12-31-phase5-desktop-ux-fixes.md # 第五阶段桌面搜索、定位与输入体验修复计划
+            ├── 2026-12-31-phase5-desktop-ux-fixes.md # 第五阶段桌面搜索、定位与输入体验修复计划
+            └── 2026-12-31-phase6-navigation-and-shortcuts.md # 第六阶段列表导航与模式快捷键计划
 ```
 
 ## 剪贴板与隐私

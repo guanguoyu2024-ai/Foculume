@@ -2,6 +2,26 @@ use super::{Panel, theme};
 use gpui::*;
 use std::ops::Range;
 
+struct LayoutKey {
+    text: String,
+    marked: Option<Range<usize>>,
+    font_size: Pixels,
+    width: Pixels,
+}
+impl LayoutKey {
+    fn matches(
+        &self,
+        text: &str,
+        marked: &Option<Range<usize>>,
+        font_size: Pixels,
+        width: Pixels,
+    ) -> bool {
+        self.text == text
+            && &self.marked == marked
+            && self.font_size == font_size
+            && self.width == width
+    }
+}
 #[derive(Default)]
 pub(super) struct Input {
     pub text: String,
@@ -9,7 +29,7 @@ pub(super) struct Input {
     selection: Range<usize>,
     reversed: bool,
     dragging: bool,
-    layout: Option<(ShapedLine, Bounds<Pixels>)>,
+    layout: Option<(ShapedLine, Bounds<Pixels>, LayoutKey)>,
 }
 
 // 输入法以 UTF-16 计数，GPUI 字形定位使用 UTF-8 字节偏移。越界或落在代理对中间时收回到完整字符边界。
@@ -180,29 +200,37 @@ impl Panel {
                     |_, _, _| {},
                     move |mut bounds, _, window, cx| {
                         let style = window.text_style();
-                        let display: SharedString = if text.is_empty() {
-                            "搜索应用与文件".into()
+                        let font_size = style.font_size.to_pixels(window.rem_size());
+                        let width = bounds.size.width;
+                        let cached =
+                            panel.read(cx).input.layout.as_ref().filter(|(_, _, key)| {
+                                key.matches(&text, &marked, font_size, width)
+                            });
+                        let previous = cached.map(|(_, bounds, _)| *bounds);
+                        let line = if let Some((line, _, _)) = cached {
+                            line.clone()
                         } else {
-                            text.clone().into()
-                        };
-                        let run = TextRun {
-                            len: display.len(),
-                            font: style.font(),
-                            color: if text.is_empty() {
-                                theme::color(theme::TEXT_MUTED).into()
+                            let display: SharedString = if text.is_empty() {
+                                "搜索应用与文件".into()
                             } else {
-                                style.color
-                            },
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
+                                text.clone().into()
+                            };
+                            let run = TextRun {
+                                len: display.len(),
+                                font: style.font(),
+                                color: if text.is_empty() {
+                                    theme::color(theme::TEXT_MUTED).into()
+                                } else {
+                                    style.color
+                                },
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            window
+                                .text_system()
+                                .shape_line(display, font_size, &[run], None)
                         };
-                        let line = window.text_system().shape_line(
-                            display,
-                            style.font_size.to_pixels(window.rem_size()),
-                            &[run],
-                            None,
-                        );
                         // 渲染与输入法共享行原点，长查询横向移动时仍对齐候选窗。
                         let scroll = (line.x_for_index(byte_index(&text, head))
                             - bounds.size.width
@@ -220,7 +248,7 @@ impl Panel {
                             };
                             window.paint_quad(fill(rect, color).corner_radii(px(1.)));
                         }
-                        if let Some(range) = marked {
+                        if let Some(range) = marked.clone() {
                             let mark = range_bounds(&text, range, bounds, |n| line.x_for_index(n));
                             window.paint_underline(
                                 point(mark.left(), mark.bottom() - px(2.)),
@@ -236,7 +264,20 @@ impl Panel {
                         if let Err(e) = line.paint(bounds.origin, bounds.size.height, window, cx) {
                             eprintln!("绘制输入文本失败：{e}");
                         }
-                        panel.update(cx, |panel, _| panel.input.layout = Some((line, bounds)));
+                        if previous != Some(bounds) {
+                            panel.update(cx, |panel, _| {
+                                panel.input.layout = Some((
+                                    line,
+                                    bounds,
+                                    LayoutKey {
+                                        text,
+                                        marked,
+                                        font_size,
+                                        width,
+                                    },
+                                ))
+                            });
+                        }
                         window.handle_input(&focus, ElementInputHandler::new(bounds, panel), cx);
                     },
                 )
@@ -307,7 +348,7 @@ impl EntityInputHandler for Panel {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (line, bounds) = self.input.layout.as_ref()?;
+        let (line, bounds, _) = self.input.layout.as_ref()?;
         Some(range_bounds(&self.input.text, range, *bounds, |n| {
             line.x_for_index(n)
         }))
@@ -318,7 +359,7 @@ impl EntityInputHandler for Panel {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let (line, bounds) = self.input.layout.as_ref()?;
+        let (line, bounds, _) = self.input.layout.as_ref()?;
         let index = line
             .closest_index_for_x(point.x - bounds.left())
             .min(self.input.text.len());
@@ -426,4 +467,19 @@ fn select_replace_compose_and_delete() {
     input.select_all();
     input.backspace();
     assert!(input.text.is_empty());
+}
+
+#[::core::prelude::v1::test]
+fn layout_reuses_only_matching_text_mark_and_metrics() {
+    let key = LayoutKey {
+        text: "abc".into(),
+        marked: None,
+        font_size: px(20.),
+        width: px(200.),
+    };
+    assert!(key.matches("abc", &None, px(20.), px(200.)));
+    assert!(!key.matches("abd", &None, px(20.), px(200.)));
+    assert!(!key.matches("abc", &Some(0..1), px(20.), px(200.)));
+    assert!(!key.matches("abc", &None, px(21.), px(200.)));
+    assert!(!key.matches("abc", &None, px(20.), px(201.)));
 }
