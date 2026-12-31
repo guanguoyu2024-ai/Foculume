@@ -1,0 +1,22 @@
+name: Verification Gate
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - shell: bash
+        run: |
+          cmp AGENTS.md CLAUDE.md
+          git diff --check
+          git diff --check "${{ github.event.pull_request.base.sha || 'HEAD^' }}" HEAD
