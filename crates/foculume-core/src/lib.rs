@@ -34,3 +34,10 @@ impl SearchItem {
         }
     }
 }
+mod calculator;
+pub use calculator::calculate;
+mod history;
+pub use history::{History, preview};
+mod usage;
+pub use launch::reveal_command;
+pub use usage::Usage;

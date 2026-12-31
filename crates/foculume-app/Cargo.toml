@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 async-channel = "2"
 foculume-core = { path = "../foculume-core" }
 gpui = "=0.2.2"

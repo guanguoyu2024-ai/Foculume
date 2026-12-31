@@ -1,6 +1,44 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod clipboard;
 mod input;
+use foculume_core::{History, Usage, calculate, preview};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone)]
+enum Action {
+    Open(SearchItem),
+    Copy(String),
+}
+#[derive(Clone)]
+struct Row {
+    label: &'static str,
+    title: String,
+    subtitle: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    action: Action,
+}
+impl Row {
+    fn copy(label: &'static str, title: String, value: String) -> Self {
+        Self {
+            label,
+            title,
+            subtitle: "Enter 复制".into(),
+            ranges: vec![],
+            action: Action::Copy(value),
+        }
+    }
+}
 mod opening;
 
 use foculume_core::{Index, Kind, Launcher, SearchItem, SystemLauncher};
@@ -13,7 +51,10 @@ use gpui::{prelude::*, *};
 struct Panel {
     focus: FocusHandle,
     input: input::Input,
-    results: Vec<SearchItem>,
+    results: Vec<Row>,
+    usage: Arc<Mutex<Usage>>,
+    history: History,
+    writes: std::sync::mpsc::Sender<clipboard::Write>,
     selected: usize,
     index: Option<Index>,
     pending: Option<Task<()>>,
@@ -29,15 +70,46 @@ impl Panel {
         self.error = None;
         self.results.clear();
         cx.notify();
-        let Some(index) = self.index.clone() else {
-            return;
-        };
+        let index = self.index.clone();
         let query = self.input.text.clone();
+        let usage = self.usage.clone();
+        let history = query.starts_with("cb ").then(|| self.history.clone());
         // 每次替换任务都会取消旧响应，避免慢查询覆盖新输入。
         self.pending = Some(cx.spawn(async move |panel, cx| {
             let results = cx
                 .background_executor()
-                .spawn(async move { index.top(&query) })
+                .spawn(async move {
+                    if let Some(history) = history {
+                        return history
+                            .search(&query[3..])
+                            .into_iter()
+                            .map(|s| Row::copy("剪贴板", preview(s), s.into()))
+                            .collect::<Vec<_>>();
+                    }
+                    let mut rows = Vec::new();
+                    if let Some(value) = calculate(&query) {
+                        rows.push(Row::copy("计算", format!("= {value}"), value));
+                    }
+                    if let Some(index) = index {
+                        rows.extend(
+                            index
+                                .ranked(&query, 20, &usage.lock().unwrap(), now())
+                                .into_iter()
+                                .map(|(item, ranges)| Row {
+                                    label: if item.kind == Kind::App {
+                                        "应用"
+                                    } else {
+                                        "文件"
+                                    },
+                                    title: item.title.clone(),
+                                    subtitle: item.subtitle.clone(),
+                                    ranges,
+                                    action: Action::Open(item),
+                                }),
+                        );
+                    }
+                    rows
+                })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.results = results;
@@ -84,22 +156,72 @@ impl Panel {
                 let Some(item) = self.results.get(self.selected).cloned() else {
                     return;
                 };
+                let reveal = event.keystroke.modifiers.control
+                    || (cfg!(target_os = "macos") && event.keystroke.modifiers.platform);
+                if reveal && matches!(item.action, Action::Copy(_)) {
+                    return;
+                }
                 let Some(id) = self.opening.begin() else {
                     return;
                 };
                 self.error = None;
+                let usage = self.usage.clone();
+                let writes = self.writes.clone();
                 cx.spawn_in(window, async move |panel, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { SystemLauncher.launch(&item) })
-                        .await;
+                    let copying = matches!(item.action, Action::Copy(_));
+                    let result = match item.action {
+                        Action::Open(item) => {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    if reveal {
+                                        return SystemLauncher.reveal(&item);
+                                    }
+                                    SystemLauncher.launch(&item)?;
+                                    if let Err(e) = usage.lock().unwrap().record(&item.id, now()) {
+                                        eprintln!("无法保存使用记录 {e}");
+                                    }
+                                    Ok(())
+                                })
+                                .await
+                        }
+                        Action::Copy(value) => {
+                            let (tx, rx) = async_channel::bounded(1);
+                            let _ = writes.send((value, tx));
+                            let result = rx
+                                .recv()
+                                .await
+                                .unwrap_or_else(|_| Err("剪贴板服务不可用".into()))
+                                .map_err(std::io::Error::other);
+                            if result.is_ok() {
+                                let _ = panel.update_in(cx, |panel, _, cx| {
+                                    if panel.opening.current(id) {
+                                        panel.error = Some("已复制".into());
+                                        cx.notify();
+                                    }
+                                });
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(350))
+                                    .await;
+                            }
+                            result
+                        }
+                    };
                     let _ = panel.update_in(cx, |panel, window, cx| {
                         let Some(result) = panel.opening.finish(id, result) else {
                             return;
                         };
                         match result {
                             Ok(()) => panel.hide(window, cx),
-                            Err(e) => panel.error = Some(format!("无法打开 · {e}")),
+                            Err(e) => {
+                                panel.error = Some(format!(
+                                    "{} · {e}",
+                                    if copying {
+                                        "复制失败"
+                                    } else {
+                                        "无法打开"
+                                    }
+                                ))
+                            }
                         }
                         cx.notify();
                     });
@@ -151,7 +273,7 @@ impl Render for Panel {
         let hint = if !self.shortcut {
             "Alt+Space 不可用 · 最小化后从任务栏恢复"
         } else {
-            "↑ ↓ 选择     Enter 打开     Esc 清空或隐藏"
+            "↑ ↓ 选择    Enter 打开或复制    Ctrl/⌘+Enter 定位    cb 搜索剪贴板    Esc 清空"
         };
         let status = if self.index.is_none() {
             "正在建立索引…"
@@ -189,7 +311,7 @@ impl Render for Panel {
                     .child(self.error.clone().unwrap_or_else(|| status.into()))
                     .children(self.results.iter().enumerate().skip(start).take(7).map(
                         |(i, item)| {
-                            let app = item.kind == Kind::App;
+                            let app = item.label == "应用";
                             let path = item
                                 .subtitle
                                 .chars()
@@ -211,9 +333,21 @@ impl Render for Panel {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(if app { 0x7fe4cd } else { 0xaac6ff }))
-                                        .child(if app { "应用" } else { "文件" }),
+                                        .child(item.label),
                                 )
-                                .child(div().flex_1().truncate().child(item.title.clone()))
+                                .child(div().flex_1().truncate().child(
+                                    StyledText::new(item.title.clone()).with_highlights(
+                                        item.ranges.iter().cloned().map(|r| {
+                                            (
+                                                r,
+                                                HighlightStyle {
+                                                    color: Some(rgb(0xffda83).into()),
+                                                    ..Default::default()
+                                                },
+                                            )
+                                        }),
+                                    ),
+                                ))
                                 .child(
                                     div()
                                         .max_w(px(300.))
@@ -264,6 +398,24 @@ fn main() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus);
+                let (writes, changes) = clipboard::start();
+                cx.spawn(async move |panel, cx| {
+                    while let Ok(text) = changes.recv().await {
+                        if panel
+                            .update(cx, |panel: &mut Panel, cx| {
+                                panel.history.push(&text);
+                                if panel.input.text.starts_with("cb ") && !panel.opening.active() {
+                                    panel.search(cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                let usage = Arc::new(Mutex::new(Usage::system()));
                 cx.spawn(async move |panel, cx| {
                     let index = cx
                         .background_executor()
@@ -271,12 +423,17 @@ fn main() {
                         .await;
                     let _ = panel.update(cx, |panel: &mut Panel, cx| {
                         panel.index = Some(index);
-                        panel.search(cx);
+                        if !panel.opening.active() {
+                            panel.search(cx);
+                        }
                     });
                 })
                 .detach();
                 Panel {
                     focus,
+                    usage,
+                    writes,
+                    history: History::default(),
                     input: input::Input::default(),
                     results: Vec::new(),
                     selected: 0,

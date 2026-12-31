@@ -6,6 +6,9 @@ pub(super) struct Opening {
     active: bool,
 }
 impl Opening {
+    pub fn current(&self, id: u64) -> bool {
+        self.active && self.generation == id
+    }
     pub fn active(&self) -> bool {
         self.active
     }
@@ -22,7 +25,7 @@ impl Opening {
         Some(self.generation)
     }
     pub fn finish(&mut self, id: u64, result: io::Result<()>) -> Option<io::Result<()>> {
-        if !self.active || self.generation != id {
+        if !self.current(id) {
             return None;
         }
         self.invalidate();

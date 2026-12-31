@@ -181,7 +181,15 @@ fn system_index_combines_configured_apps_and_files() {
         ..Scope::default()
     };
     let index = Index::scan(Platform::Windows, &scope.roots, &scope);
-    assert_eq!(index.top("editor").len(), 1);
+    // 临时目录名也可能模糊命中，只统计目标路径的重复项。
+    assert_eq!(
+        index
+            .top("editor")
+            .iter()
+            .filter(|i| i.id == dir.path().join("Editor.lnk"))
+            .count(),
+        1
+    );
     assert_eq!(index.top("editor")[0].kind, Kind::App);
     assert_eq!(index.top("notes")[0].kind, Kind::File);
 }
