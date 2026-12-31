@@ -10,13 +10,27 @@ Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用�
 
 ## 下载与发布
 
-可直接前往 [GitHub Releases](https://github.com/guanguoyu2024-ai/Foculume/releases) 下载三平台预构建产物（推送 `v*` 标签后由工作流自动构建并附带 `SHA256SUMS.txt` 校验文件）：
+### macOS Homebrew 一键安装（推荐）
+
+```bash
+brew install --cask --no-quarantine guanguoyu2024-ai/tap/foculume
+```
+
+后续升级可执行：
+
+```bash
+brew upgrade --cask foculume
+```
+
+### GitHub Releases 手动下载
+
+也可直接前往 [GitHub Releases](https://github.com/guanguoyu2024-ai/Foculume/releases) 下载三平台预构建产物（推送 `v*` 标签后由工作流自动构建并附带 `SHA256SUMS.txt` 校验文件）：
 
 - **Windows (x64)**：`foculume-<ver>-windows-x64.exe`（免安装单文件）或 `foculume-<ver>-windows-x64.zip`（含可执行文件、说明与开源协议）。
 - **macOS (Apple Silicon / arm64)**：`foculume-<ver>-macos-arm64.dmg`，打开后将 `Foculume.app` 拖入 `Applications` 即可。
 - **Linux (x64)**：`foculume-<ver>-linux-x64.tar.gz`，解压后运行 `foculume-app`（托盘功能需系统提供 GTK3 与 Ayatana AppIndicator 支持）。
 
-macOS 版本当前尚未进行 Apple 公证与代码签名，首次打开若系统提示无法验证开发者或文件已损坏，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Foculume.app`。
+macOS 安装包已采用 Ad-hoc 签名但尚未进行 Apple 公证；若通过 `.dmg` 手动安装后首次打开提示无法验证开发者，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Foculume.app`。
 
 ## 包目录与职责
 
