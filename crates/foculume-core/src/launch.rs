@@ -24,7 +24,47 @@ pub fn launch_with(
     }
 }
 
+pub fn reveal_command(
+    platform: crate::Platform,
+    path: &std::path::Path,
+) -> io::Result<std::process::Command> {
+    use crate::Platform;
+    use std::process::Command;
+    let mut cmd = match platform {
+        Platform::Windows => Command::new("explorer.exe"),
+        Platform::Mac => Command::new("open"),
+        Platform::Linux => Command::new("xdg-open"),
+    };
+    match platform {
+        Platform::Windows => cmd.arg("/select,").arg(path),
+        Platform::Mac => cmd.arg("-R").arg(path),
+        Platform::Linux => cmd.arg(
+            path.parent()
+                .ok_or_else(|| io::Error::other("没有父目录"))?,
+        ),
+    };
+    Ok(cmd)
+}
 pub trait Launcher {
+    fn reveal(&self, item: &SearchItem) -> io::Result<()> {
+        let path = &item.launch_target;
+        std::fs::metadata(path)?;
+        let platform = if cfg!(windows) {
+            crate::Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            crate::Platform::Mac
+        } else {
+            crate::Platform::Linux
+        };
+        let mut cmd = reveal_command(platform, path)?;
+        // Explorer 可能把请求转交已有进程，退出码不表示定位结果。
+        if cfg!(windows) {
+            cmd.spawn()?;
+            Ok(())
+        } else {
+            run_desktop(&mut cmd)
+        }
+    }
     fn launch(&self, item: &SearchItem) -> io::Result<()>;
 }
 
@@ -47,7 +87,10 @@ fn run_desktop(command: &mut std::process::Command) -> io::Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("gio launch: {status}")))
+        Err(io::Error::other(format!(
+            "{:?}: {status}",
+            command.get_program()
+        )))
     }
 }
 

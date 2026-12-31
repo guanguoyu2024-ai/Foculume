@@ -41,6 +41,19 @@ impl Index {
         self.search(query, 20)
     }
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchItem> {
+        self.ranked(query, limit, &crate::Usage::default(), 0)
+            .into_iter()
+            .map(|r| r.0)
+            .collect()
+    }
+    pub fn ranked(
+        &self,
+        query: &str,
+        limit: usize,
+        usage: &crate::Usage,
+        now: u64,
+    ) -> Vec<(SearchItem, Vec<std::ops::Range<usize>>)> {
+        use unicode_segmentation::UnicodeSegmentation;
         if limit == 0 {
             return Vec::new();
         }
@@ -71,7 +84,7 @@ impl Index {
             } else {
                 continue;
             };
-            let weight = rank + 40 * u32::from(c.item.kind == Kind::App);
+            let weight = (rank, usage.score(&c.item.id, now), c.item.kind == Kind::App);
             hits.push((Reverse(weight), &c.item.title, &c.item.id, i));
         }
         // 只对前 N 项排序，路径作同分决胜项，避免目录遍历顺序改变高亮结果。
@@ -81,7 +94,33 @@ impl Index {
         }
         hits.sort_unstable();
         hits.into_iter()
-            .map(|(_, _, _, i)| snapshot[i].item.clone())
+            .map(|(_, _, _, i)| {
+                let c = &snapshot[i];
+                let mut indices = vec![];
+                // nucleo 按字素计数，GPUI 需要原始字符串上的字节区间。
+                let ranges = if !needle.is_empty()
+                    && pattern
+                        .indices(c.title.slice(..), &mut matcher, &mut indices)
+                        .is_some()
+                {
+                    indices.sort_unstable();
+                    indices.dedup();
+                    c.item
+                        .title
+                        .grapheme_indices(true)
+                        .enumerate()
+                        .filter_map(|(j, (start, g))| {
+                            indices
+                                .binary_search(&(j as u32))
+                                .is_ok()
+                                .then_some(start..start + g.len())
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                (c.item.clone(), ranges)
+            })
             .collect()
     }
 }
