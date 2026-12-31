@@ -142,6 +142,9 @@ jobs:
           EOF
 
           plutil -lint "${APP_DIR}/Contents/Info.plist"
+          # Ad-hoc 签名并严格校验，避免 Apple Silicon 报告未签名应用“已损坏”
+          codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
           ln -s /Applications dmg-root/Applications
           hdiutil create \
             -volname "Foculume" \
@@ -208,7 +211,11 @@ jobs:
             printf -- '- **校验文件**：`SHA256SUMS.txt`\n\n'
             cat <<'EOF'
           ### macOS 首次打开说明
-          当前 macOS 构建尚未进行 Apple 公证与代码签名，首次打开若提示无法验证开发者或文件已损坏，可任选以下方式放行：
+          当前 macOS 构建已采用 Ad-hoc 签名，尚未进行 Apple 公证。推荐使用 Homebrew 安装：
+          ```bash
+          brew install --cask --no-quarantine guanguoyu2024-ai/tap/foculume
+          ```
+          若直接下载 `.dmg` 安装，首次打开如提示无法验证开发者，可任选以下方式放行：
           1. 打开「系统设置 → 隐私与安全性」，在底部安全提示中点击「仍要打开」。
           2. 或在终端执行：
              ```bash
@@ -235,3 +242,99 @@ jobs:
             fi
             gh release create "${TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
+
+  update-homebrew-tap:
+    needs: release
+    # GitHub Actions 禁止在 job 级 if 直接引用 secrets，改在首步检测并按需平滑跳过
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN availability
+        id: check
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "未配置 HOMEBREW_TAP_TOKEN，跳过 Homebrew Tap 同步"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve macOS DMG SHA256 from Release
+        id: dmg
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          ASSET_NAME="foculume-${VER}-macos-arm64.dmg"
+          TMP_DIR="$(mktemp -d)"
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "SHA256SUMS.txt" \
+            --dir "${TMP_DIR}"
+          SHA256="$(awk -v target="${ASSET_NAME}" '$2 == target || $2 == ("*" target) { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+          if [[ ! "${SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "未能从 SHA256SUMS.txt 提取有效的 ${ASSET_NAME} SHA256" >&2
+            cat "${TMP_DIR}/SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: guanguoyu2024-ai/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Casks/foculume.rb and push
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.dmg.outputs.ver }}"
+          SHA256="${{ steps.dmg.outputs.sha256 }}"
+          mkdir -p homebrew-tap/Casks
+          cat > homebrew-tap/Casks/foculume.rb <<EOF
+          cask "foculume" do
+            version "${VER}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/guanguoyu2024-ai/Foculume/releases/download/v#{version}/foculume-#{version}-macos-arm64.dmg"
+            name "Foculume"
+            desc "Fast, minimalist cross-platform local file and application launcher"
+            homepage "https://github.com/guanguoyu2024-ai/Foculume"
+
+            depends_on arch: :arm64
+
+            app "Foculume.app"
+
+            zap trash: [
+              "~/Library/Application Support/Foculume",
+              "~/Library/Caches/io.github.guanguoyu2024-ai.foculume",
+              "~/Library/Preferences/io.github.guanguoyu2024-ai.foculume.plist",
+            ]
+          end
+          EOF
+
+          cd homebrew-tap
+          if git diff --quiet -- Casks/foculume.rb && [ -n "$(git ls-files -- Casks/foculume.rb)" ]; then
+            echo "Casks/foculume.rb 无变更，跳过提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/foculume.rb
+          git commit -m "chore: 更新 foculume cask 至 v${VER}"
+          git push
