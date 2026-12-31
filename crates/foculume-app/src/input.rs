@@ -7,6 +7,8 @@ pub(super) struct Input {
     pub text: String,
     pub marked: Option<Range<usize>>,
     selection: Range<usize>,
+    reversed: bool,
+    dragging: bool,
     layout: Option<(ShapedLine, Bounds<Pixels>)>,
 }
 
@@ -39,7 +41,51 @@ impl Input {
     pub fn changed(&self, last: &str) -> bool {
         self.marked.is_none() && self.text != last
     }
+    fn head(&self) -> usize {
+        if self.reversed {
+            self.selection.start
+        } else {
+            self.selection.end
+        }
+    }
+    fn move_to(&mut self, pos: usize, extend: bool) {
+        let anchor = if !extend {
+            pos
+        } else if self.reversed {
+            self.selection.end
+        } else {
+            self.selection.start
+        };
+        self.selection = anchor.min(pos)..anchor.max(pos);
+        self.reversed = pos < anchor;
+    }
+    pub fn navigate(&mut self, key: &str, extend: bool) {
+        let pos = self.head();
+        let byte = byte_index(&self.text, pos);
+        let next = match key {
+            "home" => 0,
+            "end" => self.text.encode_utf16().count(),
+            "left" if !extend && !self.selection.is_empty() => self.selection.start,
+            "right" if !extend && !self.selection.is_empty() => self.selection.end,
+            "left" => {
+                pos - self.text[..byte]
+                    .chars()
+                    .next_back()
+                    .map_or(0, char::len_utf16)
+            }
+            "right" => pos + self.text[byte..].chars().next().map_or(0, char::len_utf16),
+            _ => return,
+        };
+        self.move_to(next, extend);
+    }
+    pub fn delete_forward(&mut self) {
+        if self.selection.is_empty() {
+            self.navigate("right", true);
+        }
+        self.replace(None, "", false, None);
+    }
     pub fn select_all(&mut self) {
+        self.reversed = false;
         self.selection = 0..self.text.encode_utf16().count()
     }
     pub fn selected(&self) -> &str {
@@ -69,6 +115,7 @@ impl Input {
         let relative = selected.unwrap_or(len..len);
         let absolute = |offset| base + clean[..byte_index(&clean, offset)].encode_utf16().count();
         self.selection = absolute(relative.start)..absolute(relative.end.max(relative.start));
+        self.reversed = false;
         self.layout = None;
     }
     pub fn backspace(&mut self) {
@@ -88,58 +135,114 @@ impl Panel {
         let panel = cx.entity();
         let text = self.input.text.clone();
         let selected = self.input.selection.clone();
-        canvas(
-            |_, _, _| {},
-            move |mut bounds, _, window, cx| {
-                let style = window.text_style();
-                let display: SharedString = if text.is_empty() {
-                    "搜索应用与文件".into()
-                } else {
-                    text.clone().into()
-                };
-                let run = TextRun {
-                    len: display.len(),
-                    font: style.font(),
-                    color: if text.is_empty() {
-                        theme::color(theme::TEXT_MUTED).into()
-                    } else {
-                        style.color
+        let head = self.input.head();
+        let marked = self.input.marked.clone();
+        let visible = self.caret_visible;
+        div()
+            .w_full()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|p, event: &MouseDownEvent, window, cx| {
+                    window.focus(&p.focus);
+                    if p.input.marked.is_some() {
+                        return;
+                    }
+                    p.input.dragging = event.click_count == 1;
+                    if event.click_count >= 2 {
+                        p.input.select_all();
+                    } else if let Some(pos) =
+                        p.character_index_for_point(event.position, window, cx)
+                    {
+                        p.input.move_to(pos, event.modifiers.shift);
+                    }
+                    p.reset_caret_blink(cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|p, event: &MouseMoveEvent, window, cx| {
+                if p.input.dragging
+                    && let Some(pos) = p.character_index_for_point(event.position, window, cx)
+                {
+                    p.input.move_to(pos, true);
+                    p.reset_caret_blink(cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|p, _, _, _| p.input.dragging = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|p, _, _, _| p.input.dragging = false),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |mut bounds, _, window, cx| {
+                        let style = window.text_style();
+                        let display: SharedString = if text.is_empty() {
+                            "搜索应用与文件".into()
+                        } else {
+                            text.clone().into()
+                        };
+                        let run = TextRun {
+                            len: display.len(),
+                            font: style.font(),
+                            color: if text.is_empty() {
+                                theme::color(theme::TEXT_MUTED).into()
+                            } else {
+                                style.color
+                            },
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window.text_system().shape_line(
+                            display,
+                            style.font_size.to_pixels(window.rem_size()),
+                            &[run],
+                            None,
+                        );
+                        // 渲染与输入法共享行原点，长查询横向移动时仍对齐候选窗。
+                        let scroll = (line.x_for_index(byte_index(&text, head))
+                            - bounds.size.width
+                            + px(2.))
+                        .max(px(0.));
+                        bounds.origin.x -= scroll;
+                        let mut rect =
+                            range_bounds(&text, selected, bounds, |n| line.x_for_index(n));
+                        if focus.is_focused(window) && (visible || rect.size.width > px(0.)) {
+                            let color = if rect.size.width == px(0.) {
+                                rect.size.width = px(2.);
+                                theme::color(theme::INPUT_CARET)
+                            } else {
+                                theme::color_alpha(theme::INPUT_SELECTION_BG)
+                            };
+                            window.paint_quad(fill(rect, color).corner_radii(px(1.)));
+                        }
+                        if let Some(range) = marked {
+                            let mark = range_bounds(&text, range, bounds, |n| line.x_for_index(n));
+                            window.paint_underline(
+                                point(mark.left(), mark.bottom() - px(2.)),
+                                mark.size.width,
+                                &UnderlineStyle {
+                                    thickness: px(1.),
+                                    // 预编辑下划线与光标同用暖金色，和普通正文区分开。
+                                    color: Some(theme::color(theme::INPUT_CARET).into()),
+                                    wavy: false,
+                                },
+                            );
+                        }
+                        if let Err(e) = line.paint(bounds.origin, bounds.size.height, window, cx) {
+                            eprintln!("绘制输入文本失败：{e}");
+                        }
+                        panel.update(cx, |panel, _| panel.input.layout = Some((line, bounds)));
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, panel), cx);
                     },
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(
-                    display,
-                    style.font_size.to_pixels(window.rem_size()),
-                    &[run],
-                    None,
-                );
-                // 渲染与输入法共享行原点，长查询横向移动时仍对齐候选窗。
-                let scroll = (line.x_for_index(byte_index(&text, selected.end))
-                    - bounds.size.width
-                    + px(2.))
-                .max(px(0.));
-                bounds.origin.x -= scroll;
-                let mut rect = range_bounds(&text, selected, bounds, |n| line.x_for_index(n));
-                if focus.is_focused(window) {
-                    let color = if rect.size.width == px(0.) {
-                        rect.size.width = px(2.);
-                        theme::color(theme::INPUT_CARET)
-                    } else {
-                        theme::color_alpha(theme::INPUT_SELECTION_BG)
-                    };
-                    window.paint_quad(fill(rect, color));
-                }
-                if let Err(e) = line.paint(bounds.origin, bounds.size.height, window, cx) {
-                    eprintln!("绘制输入文本失败：{e}");
-                }
-                panel.update(cx, |panel, _| panel.input.layout = Some((line, bounds)));
-                window.handle_input(&focus, ElementInputHandler::new(bounds, panel), cx);
-            },
-        )
-        .w_full()
-        .h(px(30.))
+                )
+                .w_full()
+                .h(px(30.)),
+            )
     }
 }
 
@@ -165,7 +268,7 @@ impl EntityInputHandler for Panel {
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.input.selection.clone(),
-            reversed: false,
+            reversed: self.input.reversed,
         })
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -226,6 +329,28 @@ impl EntityInputHandler for Panel {
 #[cfg(test)]
 mod tests {
     use super::{Input, range_bounds};
+    #[test]
+    fn directional_selection_and_forward_delete() {
+        let mut s = Input::default();
+        s.replace(None, "中😀A", false, None);
+        s.navigate("left", false);
+        s.navigate("left", true);
+        assert_eq!(s.selected(), "😀");
+        assert!(s.reversed);
+        s.navigate("right", true);
+        assert!(s.selected().is_empty());
+        s.navigate("home", true);
+        assert_eq!(s.selected(), "中😀");
+        s.navigate("left", false);
+        s.navigate("right", false);
+        s.delete_forward();
+        assert_eq!(s.text, "中A");
+        s.navigate("end", true);
+        assert_eq!(s.selected(), "A");
+        s.move_to(0, true);
+        assert_eq!(s.selected(), "中");
+    }
+
     use gpui::{Bounds, point, px, size};
     #[test]
     fn composition_selection_is_relative_to_mark_and_tracks_commit() {

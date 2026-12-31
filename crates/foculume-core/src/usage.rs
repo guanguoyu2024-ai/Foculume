@@ -89,6 +89,9 @@ impl Usage {
         self.entries.extend(records);
         Ok(())
     }
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &PathBuf> {
+        self.entries.keys()
+    }
     pub fn score(&self, id: &Path, now: u64) -> u64 {
         let Some(&(count, last)) = self.entries.get(id) else {
             return 0;

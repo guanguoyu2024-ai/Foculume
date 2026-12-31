@@ -157,7 +157,13 @@ impl Platform {
             Self::Windows => ["APPDATA", "ProgramData"]
                 .into_iter()
                 .filter_map(std::env::var_os)
-                .map(|root| PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"))
+                .map(|root| {
+                    PathBuf::from(root)
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu")
+                        .join("Programs")
+                })
                 .collect(),
             Self::Mac => dirs::home_dir()
                 .map(|p| p.join("Applications"))

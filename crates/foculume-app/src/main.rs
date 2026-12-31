@@ -49,11 +49,11 @@ use global_hotkey::{
 };
 use gpui::{prelude::*, *};
 
-use foculume_core::{LaunchTarget, Mode};
+use foculume_core::Mode;
 use std::sync::atomic::{AtomicU64, Ordering};
 mod tray;
 fn clipboard_query(raw: &str, mode: Mode) -> bool {
-    raw.starts_with("cb ") && parse(raw, mode).0 == Mode::All
+    (raw == "cb" || raw.starts_with("cb ")) && parse(raw, mode).0 == Mode::All
 }
 fn calculation(mode: Mode, text: &str) -> Option<String> {
     if mode == Mode::All {
@@ -73,7 +73,7 @@ fn parse(text: &str, mode: Mode) -> (Mode, &str) {
             return (category, rest);
         }
     }
-    if text.starts_with("cb ") || text.starts_with('=') {
+    if text == "cb" || text.starts_with("cb ") || text.starts_with('=') {
         (Mode::All, text)
     } else {
         (mode, text)
@@ -115,11 +115,55 @@ struct Panel {
     error: Option<String>,
     shortcut: bool,
     hidden: bool,
+    caret_visible: bool,
+    caret_epoch: u64,
+    blink: Option<Task<()>>,
 }
 
+fn blink_active(hidden: bool, current: u64, epoch: u64) -> bool {
+    !hidden && current == epoch
+}
 impl Panel {
-    fn search(&mut self, cx: &mut Context<Self>) {
+    fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
+        if self.hidden {
+            return;
+        }
+        self.caret_visible = true;
+        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        let epoch = self.caret_epoch;
+        // 替换 Task 会取消上一轮等待，连续输入时只保留一个定时器。
+        self.blink = Some(cx.spawn(async move |panel, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                if !panel
+                    .update(cx, |p, cx| {
+                        if !blink_active(p.hidden, p.caret_epoch, epoch) {
+                            return false;
+                        }
+                        p.caret_visible = !p.caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        }));
         cx.notify();
+    }
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.hidden {
+            self.hidden = false;
+            self.refresh(cx);
+        }
+        self.reset_caret_blink(cx);
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.reset_caret_blink(cx);
         if !self.input.changed(&self.last) {
             return;
         }
@@ -136,7 +180,10 @@ impl Panel {
         self.query(cx);
     }
 
-    fn query(&mut self, _: &mut Context<Self>) {
+    fn query(&mut self, cx: &mut Context<Self>) {
+        if self.hidden {
+            return;
+        }
         let index = self.index.clone();
         let (mode, text) = parse(&self.last, self.mode);
         let query = text.to_owned();
@@ -146,12 +193,13 @@ impl Panel {
         // 单消费者只保留一个待执行请求，运行中的扫描在下一批检查代次。
         let epoch = self.epoch.clone();
         let id = epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.jobs.force_send((
+        let delay = history.is_none() && !query.trim().is_empty() && !query.starts_with('=');
+        let job: Job = (
             id,
             Box::new(move || {
                 if let Some(history) = history {
                     return history
-                        .search(&query[3..])
+                        .search(query.strip_prefix("cb").unwrap_or_default().trim_start())
                         .into_iter()
                         .map(|s| Row::copy("剪贴板", preview(s), s.into()))
                         .collect::<Vec<_>>();
@@ -182,7 +230,22 @@ impl Panel {
                 }
                 rows
             }),
-        ));
+        );
+        if delay {
+            let jobs = self.jobs.clone();
+            let generation = self.epoch.clone();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if generation.load(Ordering::Relaxed) == id {
+                    let _ = jobs.force_send(job);
+                }
+            })
+            .detach();
+        } else {
+            let _ = self.jobs.force_send(job);
+        }
     }
     fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let text = parse(&self.input.text, self.mode).1.to_owned();
@@ -191,30 +254,37 @@ impl Panel {
         self.mode = mode;
         self.refresh(cx);
     }
-    fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hidden = true;
-        self.input = Default::default();
-        self.mode = Mode::All;
-        self.refresh(cx);
-        cx.notify();
-        // 热键冲突时保留任务栏恢复入口。
+    fn hide(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         if !self.shortcut {
             window.minimize_window();
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        cx.hide();
-        #[cfg(target_os = "windows")]
-        if !show_native(window, false) {
+        } else {
+            #[cfg(target_os = "macos")]
+            _cx.hide();
+            #[cfg(windows)]
+            if !show_native(window, false) {
+                window.minimize_window();
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             window.minimize_window();
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        window.minimize_window();
+        self.hidden = true;
+        self.blink = None;
+        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.opening.invalidate();
+        self.input = Default::default();
+        self.last.clear();
+        self.results.clear();
+        self.mode = Mode::All;
+        self.error = None;
+        self.dirty = false;
     }
-
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.input.marked.is_some() {
             return;
+        }
+        if event.keystroke.key != "escape" {
+            self.reset_caret_blink(cx);
         }
         let mods = event.keystroke.modifiers;
         let command = !mods.alt
@@ -263,6 +333,13 @@ impl Panel {
                 self.manual_selection |= self.selected != Some(next);
                 self.selected = Some(next);
             }
+            key @ ("left" | "right" | "home" | "end") => self.input.navigate(key, mods.shift),
+            "delete" => {
+                self.input.delete_forward();
+                cx.stop_propagation();
+                self.search(cx);
+                return;
+            }
             "backspace" => {
                 self.input.backspace();
                 cx.stop_propagation();
@@ -298,16 +375,7 @@ impl Panel {
                 };
                 let reveal = event.keystroke.modifiers.control
                     || (cfg!(target_os = "macos") && event.keystroke.modifiers.platform);
-                if reveal
-                    && matches!(
-                        &item.action,
-                        Action::Copy(_)
-                            | Action::Open(SearchItem {
-                                launch_target: LaunchTarget::Package(_),
-                                ..
-                            })
-                    )
-                {
+                if reveal && matches!(&item.action, Action::Copy(_)) {
                     return;
                 }
                 let Some(id) = self.opening.begin() else {
@@ -360,12 +428,14 @@ impl Panel {
                             return;
                         };
                         match result {
-                            Ok(()) => panel.hide(window, cx),
+                            Ok(()) => return panel.hide(window, cx),
                             Err(e) => {
                                 panel.error = Some(format!(
                                     "{} · {e}",
                                     if copying {
                                         "复制失败"
+                                    } else if reveal {
+                                        "无法定位"
                                     } else {
                                         "无法打开"
                                     }
@@ -408,15 +478,30 @@ fn should_hide(window: &Window) -> bool {
 
 #[cfg(windows)]
 fn show_native(window: &Window, visible: bool) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
     let Some(hwnd) = native_handle(window) else {
         return false;
     };
     // GPUI 0.2.2 在 Windows 的 App::hide 为空实现，关闭最后一个窗口则会退出消息循环。
-    // HWND 来自当前仍存活的窗口，仅在 UI 线程发出异步显示请求。
-    unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE }).as_bool() }
+    // 返回值只代表先前可见性，已有句柄时不可再回退到最小化。
+    unsafe {
+        let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+    true
 }
 
+fn hint_text(shortcut: bool, is_macos: bool) -> &'static str {
+    match (shortcut, is_macos) {
+        (false, false) => "Alt+Space 不可用 · 最小化后从任务栏恢复",
+        (false, true) => "⌥+Space 不可用 · 最小化后从任务栏恢复",
+        (true, false) => {
+            "↑ ↓ 选择    Enter 打开或复制    Ctrl+Enter 定位    cb 剪贴板    Esc 返回或隐藏"
+        }
+        (true, true) => {
+            "↑ ↓ 选择    Enter 打开或复制    ⌘+Enter 定位    cb 剪贴板    Esc 返回或隐藏"
+        }
+    }
+}
 fn active_mode_badge(raw: &str, mode: Mode) -> (theme::BadgeKind, &'static str) {
     let (parsed_mode, parsed_query) = parse(raw, mode);
     if clipboard_query(raw, mode) {
@@ -440,12 +525,9 @@ fn active_mode_badge(raw: &str, mode: Mode) -> (theme::BadgeKind, &'static str) 
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hint = if !self.shortcut {
-            "Alt+Space 不可用 · 最小化后从任务栏恢复"
-        } else {
-            "↑ ↓ 选择    Enter 打开或复制    Ctrl/⌘+Enter 定位    cb 搜索剪贴板    Esc 返回或隐藏"
-        };
-        let status = if self.index.is_none() {
+        let hint = hint_text(self.shortcut, cfg!(target_os = "macos"));
+        let clipboard = clipboard_query(&self.input.text, self.mode);
+        let status = if self.index.is_none() && !clipboard {
             "正在建立索引…"
         } else if self.dirty {
             "搜索中…"
@@ -454,49 +536,43 @@ impl Render for Panel {
         } else if self.selected.is_none() {
             "原条目已移除，请用方向键重新选择"
         } else if self.results.is_empty() {
-            "未找到匹配项"
+            if !clipboard {
+                "未找到匹配项"
+            } else if self.history.search("").is_empty() {
+                "暂无剪贴板文本记录（复制文本后自动收录）"
+            } else {
+                "未找到匹配的剪贴板记录"
+            }
         } else {
             ""
         };
         let (mode_kind, mode_label) = active_mode_badge(&self.input.text, self.mode);
         let mode_badge = theme::badge_style(mode_kind);
         let start = self.selected.unwrap_or_default().saturating_sub(6);
-        let feedback = if let Some(msg) = &self.error {
-            if msg == "已复制" {
-                Some(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_xs()
-                        .text_color(theme::color(theme::NOTICE_TEXT))
-                        .child(msg.clone()),
-                )
-            } else {
-                Some(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .mb_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ERROR_BG))
-                        .border_1()
-                        .border_color(theme::color_alpha(theme::ERROR_BORDER))
-                        .text_xs()
-                        .text_color(theme::color(theme::ERROR_TEXT))
-                        .child(msg.clone()),
-                )
-            }
-        } else if !status.is_empty() {
-            Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(theme::color(theme::STATUS_TEXT))
-                    .child(status),
-            )
-        } else {
-            None
+        // 状态行始终占用固定高度，提示出现或消失时结果列表不会上下跳动；仅按消息类型切换暖金主题配色。
+        let feedback = div()
+            .flex_none()
+            .h(px(24.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::color_alpha(theme::TRANSPARENT))
+            .text_xs()
+            .truncate();
+        let feedback = match &self.error {
+            Some(msg) if msg == "已复制" => feedback
+                .text_color(theme::color(theme::NOTICE_TEXT))
+                .child(msg.clone()),
+            Some(msg) => feedback
+                .bg(theme::color_alpha(theme::ERROR_BG))
+                .border_color(theme::color_alpha(theme::ERROR_BORDER))
+                .text_color(theme::color(theme::ERROR_TEXT))
+                .child(msg.clone()),
+            None => feedback
+                .text_color(theme::color(theme::STATUS_TEXT))
+                .child(status),
         };
         div()
             .size_full()
@@ -551,7 +627,7 @@ impl Render for Panel {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(feedback)
+                    .child(feedback)
                     .children(self.results.iter().enumerate().skip(start).take(7).map(
                         |(i, item)| {
                             let is_selected = Some(i) == self.selected;
@@ -692,6 +768,33 @@ fn main() {
         };
         let handle = cx.open_window(options, |window, cx| {
             cx.new(|cx| {
+                #[cfg(windows)]
+                if let Some(hwnd) = native_handle(window) {
+                    use windows::Win32::Graphics::Dwm::{
+                        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+                    };
+                    let disabled = 1u32;
+                    if let Err(e) = unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_TRANSITIONS_FORCEDISABLED,
+                            std::ptr::from_ref(&disabled).cast(),
+                            size_of::<u32>() as u32,
+                        )
+                    } {
+                        eprintln!("禁用窗口过渡失败：{e}");
+                    }
+                }
+                cx.observe_window_activation(window, |panel: &mut Panel, window, cx| {
+                    if should_hide(window) {
+                        panel.resume(cx);
+                    }
+                })
+                .detach();
+                let entity = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = entity.update(cx, |p: &mut Panel, cx| p.reset_caret_blink(cx));
+                });
                 let focus = cx.focus_handle();
                 window.focus(&focus);
                 let (writes, changes) = clipboard::start();
@@ -807,6 +910,9 @@ fn main() {
                     error: None,
                     shortcut,
                     hidden: false,
+                    caret_visible: true,
+                    caret_epoch: 0,
+                    blink: None,
                 }
             })
         });
@@ -850,7 +956,7 @@ fn main() {
                         } else {
                             #[cfg(target_os = "windows")]
                             show_native(window, true);
-                            panel.hidden = false;
+                            panel.resume(cx);
                             cx.activate(true);
                             window.activate_window();
                             window.focus(&panel.focus);
@@ -1008,6 +1114,9 @@ fn enter_only_opens_current_results() {
 
 #[::core::prelude::v1::test]
 fn category_prefix_never_reinterprets_clipboard() {
+    assert!(clipboard_query("cb", Mode::Files));
+    assert!(!clipboard_query("cba", Mode::All));
+    assert_eq!(parse("cb", Mode::Apps).0, Mode::All);
     assert!(!clipboard_query("app cb test", Mode::All));
     assert!(clipboard_query("cb test", Mode::All));
     assert!(clipboard_query("cb test", Mode::Apps));
@@ -1019,6 +1128,25 @@ fn category_search_excludes_calculations() {
         assert_eq!(calculation(mode, text), None);
     }
     assert_eq!(calculation(Mode::All, "1+2").as_deref(), Some("3"));
+}
+
+#[::core::prelude::v1::test]
+fn platform_hints() {
+    for (mac, enter, space) in [
+        (false, "Ctrl+Enter", "Alt+Space"),
+        (true, "⌘+Enter", "⌥+Space"),
+    ] {
+        assert!(hint_text(true, mac).contains(enter));
+        assert!(hint_text(false, mac).contains(space));
+        assert_eq!(hint_text(true, mac).contains('⌘'), mac);
+    }
+}
+
+#[::core::prelude::v1::test]
+fn hidden_or_superseded_caret_stops() {
+    assert!(!blink_active(true, 2, 2));
+    assert!(!blink_active(false, 3, 2));
+    assert!(blink_active(false, 3, 3));
 }
 
 #[::core::prelude::v1::test]
