@@ -49,7 +49,11 @@ Foculume/                                         # 跨平台本地搜索工具
 │   │   ├── build.rs                              # Windows 构建期将多尺寸图标嵌入可执行文件资源
 │   │   └── src/                                  # 桌面交互模块
 │   │       ├── clipboard.rs                      # 启动首采、核验 Windows 排除标记并回传写入历史
-│   │       ├── input.rs                          # 鼠标拖选、双向键盘编辑、暖金闪烁光标、选区与输入法预编辑绘制
+│   │       ├── input/                            # 单行输入框
+│   │       │   ├── mod.rs                        # GPUI 焦点、快捷键、剪贴板、帧调度和固定基线绘制
+│   │       │   ├── state.rs                      # 单行编辑、双向选区与预编辑事务
+│   │       │   ├── undo.rs                       # 限长历史、合并连续编辑和重做
+│   │       │   └── word.rs                       # 词边界与 UTF-8、UTF-16 偏移转换
 │   │       ├── main.rs                           # 管理窗口、分类、可取消查询与热键、结果选择与刷新、暖金主题界面，后台记录启动事件
 │   │       ├── opening.rs                        # 隔离异步请求并测试过期回调
 │   │       ├── theme.rs                          # 统一管理琥珀暖光金深色语义色板与徽标样式
@@ -75,7 +79,8 @@ Foculume/                                         # 跨平台本地搜索工具
             ├── 2026-12-31-phase3-bugfix-and-ux.md # 第三阶段卡顿、漏索与交互升级计划
             ├── 2026-12-31-phase4-icon-and-theme.md # 第四阶段品牌图标资产与琥珀暖光金主题计划
             ├── 2026-12-31-phase5-desktop-ux-fixes.md # 第五阶段桌面搜索、定位与输入体验修复计划
-            └── 2026-12-31-phase6-navigation-and-shortcuts.md # 第六阶段列表导航与模式快捷键计划
+            ├── 2026-12-31-phase6-navigation-and-shortcuts.md # 第六阶段列表导航与模式快捷键计划
+            └── 2026-12-31-phase7-text-input-architecture.md # 第七阶段输入框架构计划
 ```
 
 ## 剪贴板与隐私

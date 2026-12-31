@@ -114,7 +114,7 @@ enum SwitchEffect {
     ReplaceAndRefresh,
 }
 
-fn apply_mode(input: &mut input::Input, mode: &mut Mode, target: Mode) -> SwitchEffect {
+fn apply_mode(input: &mut input::InputState, mode: &mut Mode, target: Mode) -> SwitchEffect {
     // 动作和徽标点击会绕过按键处理，预编辑期间必须保留输入法的替换范围。
     if input.marked.is_some() {
         return SwitchEffect::Ignore;
@@ -125,8 +125,7 @@ fn apply_mode(input: &mut input::Input, mode: &mut Mode, target: Mode) -> Switch
         return SwitchEffect::Refresh;
     }
     let text = text.to_owned();
-    input.select_all();
-    input.replace(None, &text, false, None);
+    input.rewrite(&text);
     SwitchEffect::ReplaceAndRefresh
 }
 
@@ -154,9 +153,6 @@ fn cycle_mode(mode: Mode, reverse: bool) -> Mode {
         (Mode::Documents, false) | (Mode::All, true) => Mode::Files,
         (Mode::Files, false) | (Mode::Apps, true) => Mode::All,
     }
-}
-fn moves_caret(key: &str) -> bool {
-    matches!(key, "a" | "left" | "right" | "home" | "end")
 }
 fn allow_step(held: bool, elapsed: Duration) -> bool {
     !held || elapsed >= Duration::from_millis(40)
@@ -221,7 +217,8 @@ struct Panel {
     last_frame: Instant,
     last_step: Option<Instant>,
     focus: FocusHandle,
-    input: input::Input,
+    input: Entity<input::TextInput>,
+    list: Entity<ResultList>,
     results: Vec<Row>,
     usage: Arc<Usage>,
     launches: mpsc::Sender<(std::path::PathBuf, u64)>,
@@ -239,62 +236,35 @@ struct Panel {
     error: Option<String>,
     shortcut: bool,
     hidden: bool,
-    caret_visible: bool,
-    caret_epoch: u64,
-    blink: Option<Task<()>>,
+    search_debounce: Option<Task<()>>,
 }
-
-fn blink_active(hidden: bool, current: u64, epoch: u64) -> bool {
-    !hidden && current == epoch
+fn restart_debounce<T>(pending: &mut Option<T>, spawn: impl FnOnce() -> T) {
+    // 先丢弃旧 Task，避免新计时器开始时旧任务仍在等待。
+    *pending = None;
+    *pending = Some(spawn());
+}
+fn deliver_current<T>(generation: &AtomicU64, id: u64, jobs: &async_channel::Sender<T>, job: T) {
+    if generation.load(Ordering::Relaxed) == id {
+        let _ = jobs.force_send(job);
+    }
 }
 impl Panel {
-    fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
-        if self.hidden {
-            return;
-        }
-        self.caret_visible = true;
-        self.caret_epoch = self.caret_epoch.wrapping_add(1);
-        let epoch = self.caret_epoch;
-        // 替换 Task 会取消上一轮等待，连续输入时只保留一个定时器。
-        self.blink = Some(cx.spawn(async move |panel, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(530))
-                    .await;
-                if !panel
-                    .update(cx, |p, cx| {
-                        if !blink_active(p.hidden, p.caret_epoch, epoch) {
-                            return false;
-                        }
-                        p.caret_visible = !p.caret_visible;
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false)
-                {
-                    break;
-                }
-            }
-        }));
-        cx.notify();
-    }
-    fn resume(&mut self, cx: &mut Context<Self>) {
+    fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hidden {
             self.hidden = false;
             self.refresh(cx);
         }
-        self.reset_caret_blink(cx);
+        self.input
+            .update(cx, |s, cx| s.activate(window.is_window_active(), cx));
     }
-
     fn search(&mut self, cx: &mut Context<Self>) {
-        self.reset_caret_blink(cx);
-        if !self.input.changed(&self.last) {
+        if !self.input.read(cx).state.changed(&self.last) {
             return;
         }
         self.refresh(cx);
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.last.clone_from(&self.input.text);
+        self.last.clone_from(&self.input.read(cx).state.text);
         self.dirty = true;
         self.opening.invalidate();
         self.selected = Some(0);
@@ -320,7 +290,7 @@ impl Panel {
         // 单消费者只保留一个待执行请求，运行中的扫描在下一批检查代次。
         let epoch = self.epoch.clone();
         let id = epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        let delay = history.is_none() && !query.trim().is_empty() && !query.starts_with('=');
+
         let job: Job = (
             id,
             Box::new(move || {
@@ -358,35 +328,38 @@ impl Panel {
                 rows
             }),
         );
-        if delay {
-            let jobs = self.jobs.clone();
-            let generation = self.epoch.clone();
+        let jobs = self.jobs.clone();
+        let generation = self.epoch.clone();
+        // 连续编辑（包括删空）只保留最后一次计时，代次同时拦截已在执行的旧查询。
+        restart_debounce(&mut self.search_debounce, || {
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(30))
+                    .timer(Duration::from_millis(40))
                     .await;
-                if generation.load(Ordering::Relaxed) == id {
-                    let _ = jobs.force_send(job);
-                }
+                deliver_current(&generation, id, &jobs, job);
             })
-            .detach();
-        } else {
-            let _ = self.jobs.force_send(job);
-        }
+        });
     }
-    fn cycle(&mut self, reverse: bool, cx: &mut Context<Self>) {
+    fn cycle(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.switch(
-            cycle_mode(parse(&self.input.text, self.mode).0, reverse),
+            cycle_mode(parse(&self.input.read(cx).state.text, self.mode).0, reverse),
+            window,
             cx,
         );
     }
-    fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        match apply_mode(&mut self.input, &mut self.mode, mode) {
-            SwitchEffect::Ignore => return,
-            SwitchEffect::Refresh => cx.notify(),
-            SwitchEffect::ReplaceAndRefresh => self.reset_caret_blink(cx),
+    fn switch(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        let effect = self.input.update(cx, |s, cx| {
+            let effect = apply_mode(&mut s.state, &mut self.mode, mode);
+            if effect != SwitchEffect::Ignore {
+                s.activate(!self.hidden && window.is_window_active(), cx);
+            }
+            effect
+        });
+        if effect != SwitchEffect::Ignore {
+            self.refresh(cx);
+            cx.notify();
         }
-        self.refresh(cx);
     }
     fn hide(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         if !self.shortcut {
@@ -402,11 +375,10 @@ impl Panel {
             window.minimize_window();
         }
         self.hidden = true;
-        self.blink = None;
-        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        self.search_debounce = None;
         self.epoch.fetch_add(1, Ordering::Relaxed);
         self.opening.invalidate();
-        self.input = Default::default();
+        self.input.update(_cx, |s, cx| s.clear(cx));
         self.last.clear();
         self.results.clear();
         self.motion.target(0, 0);
@@ -416,35 +388,10 @@ impl Panel {
         self.dirty = false;
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input.marked.is_some() {
+        if self.input.read(cx).state.marked.is_some() {
             return;
         }
-        let mods = event.keystroke.modifiers;
-        let command = !mods.alt
-            && !mods.shift
-            && if cfg!(target_os = "macos") {
-                mods.platform && !mods.control
-            } else {
-                mods.control && !mods.platform
-            };
         match event.keystroke.key.as_str() {
-            "a" if command => self.input.select_all(),
-            "c" if command => {
-                let value = self.input.selected();
-                if !value.is_empty() {
-                    let (tx, rx) = async_channel::bounded(1);
-                    let _ = self.writes.send((value.to_owned(), tx));
-                    cx.spawn(async move |panel, cx| {
-                        if !matches!(rx.recv().await, Ok(Ok(()))) {
-                            let _ = panel.update(cx, |p, cx| {
-                                p.error = Some("复制失败".into());
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
-                }
-            }
             key @ ("up" | "down") => {
                 cx.stop_propagation();
                 let now = Instant::now();
@@ -474,24 +421,12 @@ impl Panel {
                 }
                 return;
             }
-            key @ ("left" | "right" | "home" | "end") => self.input.navigate(key, mods.shift),
-            "delete" => {
-                self.input.delete_forward();
-                cx.stop_propagation();
-                self.search(cx);
-                return;
-            }
-            "backspace" => {
-                self.input.backspace();
-                cx.stop_propagation();
-                self.search(cx);
-                return;
-            }
             "escape"
-                if self.mode != Mode::All || parse(&self.input.text, self.mode).0 != Mode::All =>
+                if self.mode != Mode::All
+                    || parse(&self.input.read(cx).state.text, self.mode).0 != Mode::All =>
             {
                 cx.stop_propagation();
-                self.switch(Mode::All, cx);
+                self.switch(Mode::All, window, cx);
                 return;
             }
             "escape" => {
@@ -500,7 +435,7 @@ impl Panel {
                 return;
             }
             "enter" if !event.is_held => {
-                match enter(&self.input.text, self.dirty) {
+                match enter(&self.input.read(cx).state.text, self.dirty) {
                     Enter::Quit => {
                         cx.quit();
                         return;
@@ -593,9 +528,7 @@ impl Panel {
             _ => return,
         }
         cx.stop_propagation();
-        if moves_caret(&event.keystroke.key) {
-            self.reset_caret_blink(cx);
-        } else if event.keystroke.key == "enter" {
+        if event.keystroke.key == "enter" {
             cx.notify();
         }
     }
@@ -670,10 +603,136 @@ fn active_mode_badge(raw: &str, mode: Mode) -> (theme::BadgeKind, &'static str) 
     }
 }
 
-impl Render for Panel {
+struct ResultList(WeakEntity<Panel>);
+impl Render for ResultList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(panel) = self.0.upgrade() else {
+            return div();
+        };
+        panel.update(cx, |p, _| {
+            if p.motion.animating && !p.hidden {
+                let now = Instant::now();
+                p.motion
+                    .advance(now.duration_since(p.last_frame).as_secs_f32());
+                p.last_frame = now;
+                if p.motion.animating {
+                    window.request_animation_frame();
+                }
+            }
+            let scroll = p.motion.scroll_y;
+            let start = (scroll / ROW_PITCH).floor() as usize;
+            let end = ((scroll + VIEW_HEIGHT) / ROW_PITCH).ceil() as usize;
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(VIEW_HEIGHT))
+                .overflow_hidden()
+                .when(p.selected.is_some() && !p.results.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .w_full()
+                            .top(px(p.motion.highlight_y - scroll))
+                            .h(px(ROW_HEIGHT))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme::color_alpha(theme::ROW_SELECTED_BORDER))
+                            .bg(theme::color_alpha(theme::ROW_SELECTED_BG))
+                            .flex()
+                            .items_center()
+                            .pl(px(8.))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(22.))
+                                    .rounded_full()
+                                    .bg(theme::color(theme::ROW_INDICATOR)),
+                            ),
+                    )
+                })
+                .children(
+                    p.results
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .map(|(i, item)| {
+                            let is_selected = Some(i) == p.selected;
+                            let row_badge =
+                                theme::badge_style(theme::badge_kind_for_label(item.label));
+                            div()
+                                .absolute()
+                                .w_full()
+                                .top(px(i as f32 * ROW_PITCH - scroll))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .pl(px(8.))
+                                .pr_3()
+                                .h(px(ROW_HEIGHT))
+                                .border_1()
+                                .border_color(theme::color_alpha(theme::TRANSPARENT))
+                                .child(div().flex_none().w(px(3.)))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .bg(theme::color(row_badge.bg))
+                                        .border_1()
+                                        .border_color(theme::color_alpha(row_badge.border))
+                                        .text_xs()
+                                        .text_color(theme::color(row_badge.text))
+                                        .child(item.label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(theme::color(if is_selected {
+                                            theme::TEXT_SELECTED
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        }))
+                                        .child(
+                                            StyledText::new(item.title.clone()).with_highlights(
+                                                item.ranges.iter().cloned().map(|r| {
+                                                    (
+                                                        r,
+                                                        HighlightStyle {
+                                                            color: Some(
+                                                                theme::color(
+                                                                    theme::MATCH_HIGHLIGHT,
+                                                                )
+                                                                .into(),
+                                                            ),
+                                                            font_weight: Some(FontWeight::SEMIBOLD),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(300.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::color(theme::TEXT_SECONDARY))
+                                        .child(item.display_subtitle.clone()),
+                                )
+                        }),
+                )
+        })
+    }
+}
+impl Render for Panel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = hint_text(self.shortcut, cfg!(target_os = "macos"));
-        let clipboard = clipboard_query(&self.input.text, self.mode);
+        let clipboard = clipboard_query(&self.input.read(cx).state.text, self.mode);
         let status = if self.index.is_none() && !clipboard {
             "正在建立索引…"
         } else if self.dirty {
@@ -693,20 +752,8 @@ impl Render for Panel {
         } else {
             ""
         };
-        let (mode_kind, mode_label) = active_mode_badge(&self.input.text, self.mode);
+        let (mode_kind, mode_label) = active_mode_badge(&self.input.read(cx).state.text, self.mode);
         let mode_badge = theme::badge_style(mode_kind);
-        if self.motion.animating && !self.hidden {
-            let now = Instant::now();
-            self.motion
-                .advance(now.duration_since(self.last_frame).as_secs_f32());
-            self.last_frame = now;
-            if self.motion.animating {
-                window.request_animation_frame();
-            }
-        }
-        let scroll = self.motion.scroll_y;
-        let start = (scroll / ROW_PITCH).floor() as usize;
-        let end = ((scroll + VIEW_HEIGHT) / ROW_PITCH).ceil() as usize;
         // 状态行始终占用固定高度，提示出现或消失时结果列表不会上下跳动；仅按消息类型切换暖金主题配色。
         let feedback = div()
             .flex_none()
@@ -742,21 +789,29 @@ impl Render for Panel {
             .border_1()
             .border_color(theme::color_alpha(theme::BORDER_GLOW))
             .text_color(theme::color(theme::TEXT_PRIMARY))
-            .track_focus(&self.focus)
             .key_context("FoculumePanel")
-            .on_action(cx.listener(|p, _: &SwitchModeAll, _, cx| p.switch(Mode::All, cx)))
-            .on_action(cx.listener(|p, _: &SwitchModeApps, _, cx| p.switch(Mode::Apps, cx)))
             .on_action(
-                cx.listener(|p, _: &SwitchModeDocuments, _, cx| p.switch(Mode::Documents, cx)),
+                cx.listener(|p, _: &SwitchModeAll, window, cx| p.switch(Mode::All, window, cx)),
             )
-            .on_action(cx.listener(|p, _: &SwitchModeFiles, _, cx| p.switch(Mode::Files, cx)))
-            .on_action(cx.listener(|p, _: &CycleModeNext, _, cx| p.cycle(false, cx)))
-            .on_action(cx.listener(|p, _: &CycleModePrev, _, cx| p.cycle(true, cx)))
+            .on_action(
+                cx.listener(|p, _: &SwitchModeApps, window, cx| p.switch(Mode::Apps, window, cx)),
+            )
+            .on_action(cx.listener(|p, _: &SwitchModeDocuments, window, cx| {
+                p.switch(Mode::Documents, window, cx)
+            }))
+            .on_action(
+                cx.listener(|p, _: &SwitchModeFiles, window, cx| p.switch(Mode::Files, window, cx)),
+            )
+            .on_action(cx.listener(|p, _: &CycleModeNext, window, cx| p.cycle(false, window, cx)))
+            .on_action(cx.listener(|p, _: &CycleModePrev, window, cx| p.cycle(true, window, cx)))
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()
                     .relative()
+                    .flex_none()
                     .h(px(52.))
+                    .min_h(px(52.))
+                    .max_h(px(52.))
                     .px_3()
                     .flex()
                     .items_center()
@@ -772,13 +827,16 @@ impl Render for Panel {
                             .id("mode")
                             .cursor_pointer()
                             .on_click(cx.listener(|p, _, window, cx| {
-                                window.focus(&p.focus);
-                                p.cycle(false, cx);
+                                p.cycle(false, window, cx);
                             }))
                             .mr_2()
                             .rounded_md()
                             .px_2()
-                            .py(px(2.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .line_height(px(16.))
                             .bg(theme::color(mode_badge.bg))
                             .border_1()
                             .border_color(theme::color_alpha(mode_badge.border))
@@ -790,8 +848,11 @@ impl Render for Panel {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
                             .overflow_hidden()
-                            .child(self.input_element(cx)),
+                            .child(self.input.clone()),
                     ),
             )
             .child(
@@ -799,125 +860,27 @@ impl Render for Panel {
                     .flex_1()
                     .flex()
                     .flex_col()
+                    .min_h_0()
                     .gap(px(2.))
+                    .overflow_hidden()
                     .child(feedback)
                     .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .h(px(VIEW_HEIGHT))
-                            .overflow_hidden()
-                            .when(self.selected.is_some() && !self.results.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .w_full()
-                                        .top(px(self.motion.highlight_y - scroll))
-                                        .h(px(ROW_HEIGHT))
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(theme::color_alpha(
-                                            theme::ROW_SELECTED_BORDER,
-                                        ))
-                                        .bg(theme::color_alpha(theme::ROW_SELECTED_BG))
-                                        .flex()
-                                        .items_center()
-                                        .pl(px(8.))
-                                        .child(
-                                            div()
-                                                .w(px(3.))
-                                                .h(px(22.))
-                                                .rounded_full()
-                                                .bg(theme::color(theme::ROW_INDICATOR)),
-                                        ),
-                                )
-                            })
-                            .children(
-                                self.results
-                                    .iter()
-                                    .enumerate()
-                                    .skip(start)
-                                    .take(end - start)
-                                    .map(|(i, item)| {
-                                        let is_selected = Some(i) == self.selected;
-                                        let row_badge = theme::badge_style(
-                                            theme::badge_kind_for_label(item.label),
-                                        );
-                                        div()
-                                            .absolute()
-                                            .w_full()
-                                            .top(px(i as f32 * ROW_PITCH - scroll))
-                                            .flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .pl(px(8.))
-                                            .pr_3()
-                                            .h(px(ROW_HEIGHT))
-                                            .border_1()
-                                            .border_color(theme::color_alpha(theme::TRANSPARENT))
-                                            .child(div().flex_none().w(px(3.)))
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .rounded_sm()
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .bg(theme::color(row_badge.bg))
-                                                    .border_1()
-                                                    .border_color(theme::color_alpha(
-                                                        row_badge.border,
-                                                    ))
-                                                    .text_xs()
-                                                    .text_color(theme::color(row_badge.text))
-                                                    .child(item.label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_color(theme::color(if is_selected {
-                                                        theme::TEXT_SELECTED
-                                                    } else {
-                                                        theme::TEXT_PRIMARY
-                                                    }))
-                                                    .child(
-                                                        StyledText::new(item.title.clone())
-                                                            .with_highlights(
-                                                                item.ranges.iter().cloned().map(
-                                                                    |r| {
-                                                                        (
-                                                        r,
-                                                        HighlightStyle {
-                                                            color: Some(
-                                                                theme::color(
-                                                                    theme::MATCH_HIGHLIGHT,
-                                                                )
-                                                                .into(),
-                                                            ),
-                                                            font_weight: Some(FontWeight::SEMIBOLD),
-                                                            ..Default::default()
-                                                        },
-                                                    )
-                                                                    },
-                                                                ),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .max_w(px(300.))
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme::color(theme::TEXT_SECONDARY))
-                                                    .child(item.display_subtitle.clone()),
-                                            )
-                                    }),
-                            ),
+                        AnyView::from(self.list.clone()).cached(
+                            StyleRefinement::default()
+                                .w_full()
+                                .h(px(VIEW_HEIGHT))
+                                .flex_none(),
+                        ),
                     ),
             )
             .child(
                 div()
-                    .pt_2()
+                    .flex_none()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .px_2()
                     .border_t_1()
                     .border_color(theme::color(theme::DIVIDER))
@@ -930,6 +893,7 @@ impl Render for Panel {
 
 fn main() {
     Application::new().run(|cx| {
+        input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("secondary-1", SwitchModeAll, Some("FoculumePanel")),
             KeyBinding::new("secondary-2", SwitchModeApps, Some("FoculumePanel")),
@@ -989,17 +953,41 @@ fn main() {
                 cx.observe_window_activation(window, |panel: &mut Panel, window, cx| {
                     if should_hide(window) {
                         window.focus(&panel.focus);
-                        panel.resume(cx);
+                        panel.resume(window, cx);
+                    } else {
+                        panel.input.update(cx, |s, cx| s.activate(false, cx));
                     }
                 })
                 .detach();
-                let entity = cx.weak_entity();
-                cx.defer(move |cx| {
-                    let _ = entity.update(cx, |p: &mut Panel, cx| p.reset_caret_blink(cx));
-                });
                 let focus = cx.focus_handle();
                 window.focus(&focus);
                 let (writes, changes) = clipboard::start();
+                let input = cx.new(|cx| input::TextInput::new(focus.clone(), window, cx));
+                cx.subscribe(&input, |p: &mut Panel, _, event, cx| match event {
+                    input::InputEvent::Changed => p.search(cx),
+                    #[cfg(target_os = "linux")]
+                    input::InputEvent::Copy(value) => {
+                        let (tx, rx) = async_channel::bounded(1);
+                        let _ = p.writes.send((value.clone(), tx));
+                        cx.spawn(async move |panel, cx| {
+                            if !matches!(rx.recv().await, Ok(Ok(()))) {
+                                let _ = panel.update(cx, |p, cx| {
+                                    p.error = Some("复制失败".into());
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                })
+                .detach();
+                // GPUI 默认逐帧重新布局子树。仅面板通知和列表自身动画需要使结果缓存失效。
+                let parent = cx.entity();
+                let list = cx.new(|cx| {
+                    cx.observe(&parent, |_: &mut ResultList, _, cx| cx.notify())
+                        .detach();
+                    ResultList(parent.downgrade())
+                });
                 cx.spawn(async move |panel, cx| {
                     while let Ok(text) = changes.recv().await {
                         if panel
@@ -1112,7 +1100,8 @@ fn main() {
                     launches,
                     writes,
                     history: Arc::default(),
-                    input: input::Input::default(),
+                    input,
+                    list,
                     results: Vec::new(),
                     selected: Some(0),
                     manual_selection: false,
@@ -1126,9 +1115,7 @@ fn main() {
                     error: None,
                     shortcut,
                     hidden: false,
-                    caret_visible: true,
-                    caret_epoch: 0,
-                    blink: None,
+                    search_debounce: None,
                 }
             })
         });
@@ -1172,10 +1159,10 @@ fn main() {
                         } else {
                             #[cfg(target_os = "windows")]
                             show_native(window, true);
-                            panel.resume(cx);
                             cx.activate(true);
                             window.activate_window();
                             window.focus(&panel.focus);
+                            panel.resume(window, cx);
                             cx.notify();
                         }
                     })
@@ -1366,13 +1353,6 @@ fn platform_hints() {
 }
 
 #[::core::prelude::v1::test]
-fn hidden_or_superseded_caret_stops() {
-    assert!(!blink_active(true, 2, 2));
-    assert!(!blink_active(false, 3, 2));
-    assert!(blink_active(false, 3, 3));
-}
-
-#[::core::prelude::v1::test]
 fn active_mode_badge_covers_all_six_modes() {
     assert_eq!(
         active_mode_badge("", Mode::All),
@@ -1407,9 +1387,9 @@ fn active_mode_badge_covers_all_six_modes() {
 #[::core::prelude::v1::test]
 fn mode_shortcuts_and_badge_ignore_ime_preedit() {
     for prefix in ["", "cb ", "app ", "="] {
-        let mut input = input::Input::default();
-        input.replace(None, prefix, false, None);
-        input.replace(None, "zhong", true, Some(1..4));
+        let mut input = input::InputState::default();
+        input.replace_ime(None, prefix, false, None);
+        input.replace_ime(None, "zhong", true, Some(1..4));
         let marked = input.marked.clone();
         let mut mode = Mode::All;
         let current = parse(&input.text, mode).0;
@@ -1428,7 +1408,7 @@ fn mode_shortcuts_and_badge_ignore_ime_preedit() {
             assert_eq!(input.marked, marked);
             assert_eq!(input.selected(), "hon");
         }
-        input.replace(None, "中", false, None);
+        input.replace_ime(None, "中", false, None);
         assert_eq!(input.text, format!("{prefix}中"));
         assert_ne!(
             apply_mode(&mut input, &mut mode, Mode::Files),
@@ -1459,11 +1439,7 @@ fn explicit_mode_removes_overrides() {
 }
 
 #[::core::prelude::v1::test]
-fn navigation_keeps_caret_epoch_and_throttles_only_repeats() {
-    for key in ["up", "down", "tab", "c"] {
-        assert!(!moves_caret(key));
-    }
-    assert!(moves_caret("left"));
+fn navigation_throttles_only_repeats() {
     assert!(allow_step(false, Duration::ZERO));
     assert!(!allow_step(true, Duration::from_millis(20)));
     assert!(allow_step(true, Duration::from_millis(40)));
@@ -1507,4 +1483,28 @@ fn single_step_stops_within_120ms() {
         assert!(!m.animating, "{hz}Hz");
         assert_eq!((m.highlight_y, m.scroll_y), (322., 46.));
     }
+}
+
+#[::core::prelude::v1::test]
+fn debounce_releases_previous_task_before_spawning() {
+    let mut pending = None;
+    let mut previous = std::sync::Weak::new();
+    for _ in 0..10 {
+        restart_debounce(&mut pending, || {
+            assert!(previous.upgrade().is_none());
+            let token = Arc::new(());
+            previous = Arc::downgrade(&token);
+            Task::ready(token)
+        });
+    }
+}
+#[::core::prelude::v1::test]
+fn debounce_only_delivers_latest() {
+    let (tx, rx) = async_channel::bounded(4);
+    let generation = AtomicU64::new(3);
+    for id in 1..=3 {
+        deliver_current(&generation, id, &tx, id);
+    }
+    assert_eq!(rx.try_recv(), Ok(3));
+    assert!(rx.is_empty());
 }
