@@ -107,6 +107,29 @@ actions!(
     ]
 );
 
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchEffect {
+    Ignore,
+    Refresh,
+    ReplaceAndRefresh,
+}
+
+fn apply_mode(input: &mut input::Input, mode: &mut Mode, target: Mode) -> SwitchEffect {
+    // 动作和徽标点击会绕过按键处理，预编辑期间必须保留输入法的替换范围。
+    if input.marked.is_some() {
+        return SwitchEffect::Ignore;
+    }
+    *mode = target;
+    let text = switch_text(&input.text);
+    if text == input.text {
+        return SwitchEffect::Refresh;
+    }
+    let text = text.to_owned();
+    input.select_all();
+    input.replace(None, &text, false, None);
+    SwitchEffect::ReplaceAndRefresh
+}
+
 fn switch_text(raw: &str) -> &str {
     let mut text = raw;
     // 连续前缀也会覆盖显式模式，直到剩下普通查询。
@@ -358,16 +381,11 @@ impl Panel {
         );
     }
     fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        let text = switch_text(&self.input.text);
-        if text != self.input.text {
-            let text = text.to_owned();
-            self.input.select_all();
-            self.input.replace(None, &text, false, None);
-            self.reset_caret_blink(cx);
-        } else {
-            cx.notify();
+        match apply_mode(&mut self.input, &mut self.mode, mode) {
+            SwitchEffect::Ignore => return,
+            SwitchEffect::Refresh => cx.notify(),
+            SwitchEffect::ReplaceAndRefresh => self.reset_caret_blink(cx),
         }
-        self.mode = mode;
         self.refresh(cx);
     }
     fn hide(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
@@ -1384,6 +1402,41 @@ fn active_mode_badge_covers_all_six_modes() {
         active_mode_badge("cb token", Mode::Apps),
         (theme::BadgeKind::Clipboard, "剪贴板")
     );
+}
+
+#[::core::prelude::v1::test]
+fn mode_shortcuts_and_badge_ignore_ime_preedit() {
+    for prefix in ["", "cb ", "app ", "="] {
+        let mut input = input::Input::default();
+        input.replace(None, prefix, false, None);
+        input.replace(None, "zhong", true, Some(1..4));
+        let marked = input.marked.clone();
+        let mut mode = Mode::All;
+        let current = parse(&input.text, mode).0;
+        // 数字键直达、Tab 和徽标正向循环、Shift+Tab 反向循环共用切换入口。
+        for target in [
+            Mode::Files,
+            cycle_mode(current, false),
+            cycle_mode(current, true),
+        ] {
+            assert_eq!(
+                apply_mode(&mut input, &mut mode, target),
+                SwitchEffect::Ignore
+            );
+            assert_eq!(mode, Mode::All);
+            assert_eq!(input.text, format!("{prefix}zhong"));
+            assert_eq!(input.marked, marked);
+            assert_eq!(input.selected(), "hon");
+        }
+        input.replace(None, "中", false, None);
+        assert_eq!(input.text, format!("{prefix}中"));
+        assert_ne!(
+            apply_mode(&mut input, &mut mode, Mode::Files),
+            SwitchEffect::Ignore
+        );
+        assert_eq!(mode, Mode::Files);
+        assert_eq!(input.text, "中");
+    }
 }
 
 #[::core::prelude::v1::test]
