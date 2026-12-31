@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -164,7 +164,7 @@ jobs:
           tar -czf "dist/foculume-${VER}-linux-x64.tar.gz" -C staging foculume-app README.md LICENSE-MIT LICENSE-APACHE
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/*
@@ -176,7 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
@@ -228,6 +228,7 @@ jobs:
               --verify-tag
               --title "Foculume ${TAG}"
               --notes-file "${NOTES_FILE}"
+              --generate-notes
             )
             if [[ "${TAG}" == *-* ]]; then
               CREATE_ARGS+=(--prerelease)
