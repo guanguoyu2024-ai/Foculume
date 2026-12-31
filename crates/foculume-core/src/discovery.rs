@@ -85,7 +85,15 @@ impl Platform {
                     .into_owned();
                 match self {
                     Self::Windows
-                        if entry.file_type().is_file() && matches!(ext.as_str(), "lnk" | "exe") => {
+                        if entry.file_type().is_file() && matches!(ext.as_str(), "lnk" | "exe") =>
+                    {
+                        // 按用户、公共目录的优先顺序覆盖同一菜单入口，保留不同厂商的同名程序。
+                        let Ok(relative) = path.strip_prefix(root) else {
+                            continue;
+                        };
+                        if !seen.insert(relative.to_string_lossy().to_lowercase()) {
+                            continue;
+                        }
                     }
                     Self::Mac if entry.file_type().is_dir() && ext == "app" => {
                         entries.skip_current_dir()
@@ -105,7 +113,7 @@ impl Platform {
                     }
                     _ => continue,
                 }
-                if self == Self::Linux || seen.insert(title.to_lowercase()) {
+                if self != Self::Mac || seen.insert(title.to_lowercase()) {
                     apps.push(SearchItem::new(Kind::App, title, path.into()));
                 }
             }

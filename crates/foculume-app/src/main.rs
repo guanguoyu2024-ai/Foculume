@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod input;
+mod opening;
 
 use foculume_core::{Index, Kind, Launcher, SearchItem, SystemLauncher};
 use global_hotkey::{
@@ -8,23 +9,22 @@ use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
 };
 use gpui::{prelude::*, *};
-use std::ops::Range;
 
 struct Panel {
     focus: FocusHandle,
-    query: String,
-    marked: Option<Range<usize>>,
+    input: input::Input,
     results: Vec<SearchItem>,
     selected: usize,
     index: Option<Index>,
     pending: Option<Task<()>>,
-    opening: bool,
+    opening: opening::Opening,
     error: Option<String>,
     shortcut: bool,
 }
 
 impl Panel {
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.opening.invalidate();
         self.selected = 0;
         self.error = None;
         self.results.clear();
@@ -32,7 +32,7 @@ impl Panel {
         let Some(index) = self.index.clone() else {
             return;
         };
-        let query = self.query.clone();
+        let query = self.input.text.clone();
         // 每次替换任务都会取消旧响应，避免慢查询覆盖新输入。
         self.pending = Some(cx.spawn(async move |panel, cx| {
             let results = cx
@@ -47,8 +47,7 @@ impl Panel {
     }
 
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.query.clear();
-        self.marked = None;
+        self.input = Default::default();
         self.search(cx);
         // 热键冲突时保留任务栏恢复入口。
         if !self.shortcut {
@@ -66,33 +65,38 @@ impl Panel {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
+        if self.input.marked.is_some() {
             return;
         }
         match event.keystroke.key.as_str() {
             "up" => self.selected = self.selected.saturating_sub(1),
             "down" => self.selected = (self.selected + 1).min(self.results.len().saturating_sub(1)),
             "backspace" => {
-                self.query.pop();
+                self.input.backspace();
                 self.search(cx);
             }
-            "escape" if self.query.is_empty() => self.hide(window, cx),
+            "escape" if self.input.text.is_empty() => self.hide(window, cx),
             "escape" => {
-                self.query.clear();
+                self.input = Default::default();
                 self.search(cx);
             }
-            "enter" if !self.opening && !event.is_held => {
+            "enter" if !event.is_held => {
                 let Some(item) = self.results.get(self.selected).cloned() else {
                     return;
                 };
-                self.opening = true;
+                let Some(id) = self.opening.begin() else {
+                    return;
+                };
+                self.error = None;
                 cx.spawn_in(window, async move |panel, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move { SystemLauncher.launch(&item) })
                         .await;
                     let _ = panel.update_in(cx, |panel, window, cx| {
-                        panel.opening = false;
+                        let Some(result) = panel.opening.finish(id, result) else {
+                            return;
+                        };
                         match result {
                             Ok(()) => panel.hide(window, cx),
                             Err(e) => panel.error = Some(format!("无法打开 · {e}")),
@@ -110,33 +114,40 @@ impl Panel {
 }
 
 #[cfg(target_os = "windows")]
-fn show_native(window: &Window, visible: bool) -> bool {
+fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync},
-    };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+fn should_hide(window: &Window) -> bool {
+    // Windows 隐藏后 GPUI 的激活标记可能仍为真，下一次快捷键必须能恢复窗口。
+    #[cfg(windows)]
+    if let Some(hwnd) = native_handle(window) {
+        // 在当前窗口所属 UI 线程同步读取可见性，不跨回调保存句柄。
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool() {
+            return false;
+        }
+    }
+    window.is_window_active()
+}
+
+#[cfg(windows)]
+fn show_native(window: &Window, visible: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+    let Some(hwnd) = native_handle(window) else {
         return false;
     };
     // GPUI 0.2.2 在 Windows 的 App::hide 为空实现，关闭最后一个窗口则会退出消息循环。
     // HWND 来自当前仍存活的窗口，仅在 UI 线程发出异步显示请求。
-    unsafe {
-        ShowWindowAsync(
-            HWND(handle.hwnd.get() as *mut _),
-            if visible { SW_SHOW } else { SW_HIDE },
-        )
-        .as_bool()
-    }
+    unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOW } else { SW_HIDE }).as_bool() }
 }
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.focus.clone();
-        let panel = cx.entity();
         let hint = if !self.shortcut {
             "Alt+Space 不可用 · 最小化后从任务栏恢复"
         } else {
@@ -144,7 +155,7 @@ impl Render for Panel {
         };
         let status = if self.index.is_none() {
             "正在建立索引…"
-        } else if self.opening {
+        } else if self.opening.active() {
             "正在打开…"
         } else if self.results.is_empty() {
             "未找到匹配项"
@@ -170,26 +181,7 @@ impl Render for Panel {
                     .items_center()
                     .text_xl()
                     .overflow_hidden()
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                window.handle_input(
-                                    &focus,
-                                    ElementInputHandler::new(bounds, panel),
-                                    cx,
-                                )
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .when(self.query.is_empty(), |d| d.text_color(rgb(0x96a1b4)))
-                    .child(if self.query.is_empty() {
-                        "搜索应用与文件".to_string()
-                    } else {
-                        format!("{}│", self.query)
-                    }),
+                    .child(self.input_element(cx)),
             )
             .child(
                 div()
@@ -285,13 +277,12 @@ fn main() {
                 .detach();
                 Panel {
                     focus,
-                    query: String::new(),
-                    marked: None,
+                    input: input::Input::default(),
                     results: Vec::new(),
                     selected: 0,
                     index: None,
                     pending: None,
-                    opening: false,
+                    opening: opening::Opening::default(),
                     error: None,
                     shortcut,
                 }
@@ -318,7 +309,7 @@ fn main() {
                 while rx.recv().await.is_ok() {
                     if handle
                         .update(cx, |panel, window, cx| {
-                            if window.is_window_active() {
+                            if should_hide(window) {
                                 panel.hide(window, cx);
                             } else {
                                 #[cfg(target_os = "windows")]

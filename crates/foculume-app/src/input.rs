@@ -2,28 +2,132 @@ use super::Panel;
 use gpui::*;
 use std::ops::Range;
 
-impl Panel {
-    fn caret(&self) -> Range<usize> {
-        let end = self.query.encode_utf16().count();
-        end..end
-    }
+#[derive(Default)]
+pub(super) struct Input {
+    pub text: String,
+    pub marked: Option<Range<usize>>,
+    selection: Range<usize>,
+    layout: Option<(ShapedLine, Bounds<Pixels>)>,
+}
 
-    // 系统输入法按 UTF-16 定位，不能直接用这些偏移切片 Rust 字符串。
-    fn replace(
+// 输入法以 UTF-16 计数，GPUI 字形定位使用 UTF-8 字节偏移。越界或落在代理对中间时收回到完整字符边界。
+fn byte_index(text: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units > offset {
+            return byte;
+        }
+    }
+    text.len()
+}
+fn range_bounds(
+    text: &str,
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+    x: impl Fn(usize) -> Pixels,
+) -> Bounds<Pixels> {
+    let left = bounds.left() + x(byte_index(text, range.start));
+    let right = bounds.left() + x(byte_index(text, range.end));
+    Bounds::from_corners(
+        point(left.min(right), bounds.top()),
+        point(left.max(right), bounds.bottom()),
+    )
+}
+
+impl Input {
+    pub fn replace(
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        cx: &mut Context<Self>,
-    ) -> Range<usize> {
-        let range = range.or(self.marked.take()).unwrap_or_else(|| self.caret());
-        let mut units: Vec<_> = self.query.encode_utf16().collect();
-        let start = range.start.min(units.len());
-        let end = range.end.clamp(start, units.len());
+        composing: bool,
+        selected: Option<Range<usize>>,
+    ) {
+        let range = range
+            .or(self.marked.take())
+            .unwrap_or_else(|| self.selection.clone());
+        let start = byte_index(&self.text, range.start);
+        let end = byte_index(&self.text, range.end).max(start);
+        let base = self.text[..start].encode_utf16().count();
         let clean = text.trim_matches(['\n', '\r']);
-        units.splice(start..end, clean.encode_utf16());
-        self.query = String::from_utf16_lossy(&units);
-        self.search(cx);
-        start..start + clean.encode_utf16().count()
+        self.text.replace_range(start..end, clean);
+        let len = clean.encode_utf16().count();
+        self.marked = (composing && len != 0).then_some(base..base + len);
+        // 组合选区相对于本次预编辑文本，提交后插入点停在替换内容末尾。
+        let relative = selected.unwrap_or(len..len);
+        let absolute = |offset| base + clean[..byte_index(clean, offset)].encode_utf16().count();
+        self.selection = absolute(relative.start)..absolute(relative.end.max(relative.start));
+        self.layout = None;
+    }
+    pub fn backspace(&mut self) {
+        if self.selection.is_empty() {
+            let pos = byte_index(&self.text, self.selection.start);
+            if let Some(ch) = self.text[..pos].chars().next_back() {
+                self.selection.start -= ch.len_utf16();
+            }
+        }
+        self.replace(None, "", false, None);
+    }
+}
+
+impl Panel {
+    pub(super) fn input_element(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let focus = self.focus.clone();
+        let panel = cx.entity();
+        let text = self.input.text.clone();
+        let selected = self.input.selection.clone();
+        canvas(
+            |_, _, _| {},
+            move |mut bounds, _, window, cx| {
+                let style = window.text_style();
+                let display: SharedString = if text.is_empty() {
+                    "搜索应用与文件".into()
+                } else {
+                    text.clone().into()
+                };
+                let run = TextRun {
+                    len: display.len(),
+                    font: style.font(),
+                    color: if text.is_empty() {
+                        rgb(0x96a1b4).into()
+                    } else {
+                        style.color
+                    },
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    display,
+                    style.font_size.to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                );
+                // 渲染与输入法共享行原点，长查询横向移动时仍对齐候选窗。
+                let scroll = (line.x_for_index(byte_index(&text, selected.end))
+                    - bounds.size.width
+                    + px(2.))
+                .max(px(0.));
+                bounds.origin.x -= scroll;
+                let mut rect = range_bounds(&text, selected, bounds, |n| line.x_for_index(n));
+                if focus.is_focused(window) {
+                    let color = if rect.size.width == px(0.) {
+                        rect.size.width = px(1.5);
+                        rgb(0xaac6ff)
+                    } else {
+                        rgb(0x314769)
+                    };
+                    window.paint_quad(fill(rect, color));
+                }
+                if let Err(e) = line.paint(bounds.origin, bounds.size.height, window, cx) {
+                    eprintln!("绘制输入文本失败：{e}");
+                }
+                panel.update(cx, |panel, _| panel.input.layout = Some((line, bounds)));
+                window.handle_input(&focus, ElementInputHandler::new(bounds, panel), cx);
+            },
+        )
+        .w_full()
+        .h(px(30.))
     }
 }
 
@@ -35,10 +139,11 @@ impl EntityInputHandler for Panel {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let units: Vec<_> = self.query.encode_utf16().collect();
-        let text = String::from_utf16_lossy(units.get(range.clone())?);
-        *actual = Some(range);
-        Some(text)
+        let text = &self.input.text;
+        let start = byte_index(text, range.start);
+        let end = byte_index(text, range.end);
+        *actual = Some(text[..start].encode_utf16().count()..text[..end].encode_utf16().count());
+        text.get(start..end).map(str::to_owned)
     }
     fn selected_text_range(
         &mut self,
@@ -47,15 +152,15 @@ impl EntityInputHandler for Panel {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.caret(),
+            range: self.input.selection.clone(),
             reversed: false,
         })
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.clone()
+        self.input.marked.clone()
     }
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+        self.input.marked = None;
     }
     fn replace_text_in_range(
         &mut self,
@@ -64,34 +169,83 @@ impl EntityInputHandler for Panel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace(range, text, cx);
+        self.input.replace(range, text, false, None);
+        self.search(cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        selected: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mark = self.replace(range, text, cx);
-        self.marked = (!mark.is_empty()).then_some(mark);
+        self.input.replace(range, text, true, selected);
+        self.search(cx);
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
-        bounds: Bounds<Pixels>,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
+        let (line, bounds) = self.input.layout.as_ref()?;
+        Some(range_bounds(&self.input.text, range, *bounds, |n| {
+            line.x_for_index(n)
+        }))
     }
     fn character_index_for_point(
         &mut self,
-        _: Point<Pixels>,
+        point: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.caret().end)
+        let (line, bounds) = self.input.layout.as_ref()?;
+        let index = line
+            .closest_index_for_x(point.x - bounds.left())
+            .min(self.input.text.len());
+        Some(self.input.text.get(..index)?.encode_utf16().count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, range_bounds};
+    use gpui::{Bounds, point, px, size};
+    #[test]
+    fn composition_selection_is_relative_to_mark_and_tracks_commit() {
+        let mut input = Input::default();
+        input.replace(None, "😀尾", false, None);
+        input.replace(Some(2..2), "你😀好", true, Some(1..3));
+        assert_eq!(input.marked, Some(2..6));
+        assert_eq!(input.selection, 3..5);
+        input.replace(None, "你好", true, Some(1..1));
+        assert_eq!(input.selection, 3..3);
+        input.replace(None, "中", false, None);
+        assert_eq!(input.text, "😀中尾");
+        assert_eq!(input.selection, 3..3);
+        assert!(input.marked.is_none());
+        input.backspace();
+        assert_eq!(input.text, "😀尾");
+        input.backspace();
+        assert_eq!(input.text, "尾");
+    }
+    #[test]
+    fn range_geometry_uses_utf8_glyph_offsets_and_canvas_origin() {
+        let bounds = Bounds::new(point(px(15.), px(8.)), size(px(300.), px(24.)));
+        let glyph = |i| match i {
+            0 => px(0.),
+            1 => px(7.),
+            5 => px(28.),
+            8 => px(48.),
+            _ => panic!(),
+        };
+        let selected = range_bounds("a😀中", 1..3, bounds, glyph);
+        assert_eq!(selected.origin, point(px(22.), px(8.)));
+        assert_eq!(selected.size, size(px(21.), px(24.)));
+        let caret = range_bounds("a😀中", 3..3, bounds, glyph);
+        assert_eq!(caret.left(), px(43.));
+        assert_eq!(caret.size.width, px(0.));
     }
 }

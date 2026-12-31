@@ -36,11 +36,18 @@ fn files_respect_scope_and_deduplicate_overlapping_roots() {
 fn start_menu_prefers_user_shortcuts_and_ignores_unrelated_files() {
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("user");
+    let public = dir.path().join("public");
     fs::create_dir(&user).unwrap();
-    for name in ["user/Editor.LNK", "editor.lnk", "Viewer.exe", "notes.txt"] {
+    fs::create_dir(&public).unwrap();
+    for name in [
+        "user/Editor.LNK",
+        "public/editor.lnk",
+        "public/Viewer.exe",
+        "public/notes.txt",
+    ] {
         fs::write(dir.path().join(name), "").unwrap();
     }
-    let apps = Platform::Windows.apps(&[user.clone(), dir.path().into()]);
+    let apps = Platform::Windows.apps(&[user.clone(), public]);
     assert_eq!(apps.len(), 2);
     assert!(apps.iter().any(|i| i.kind == Kind::App
         && i.title == "Editor"
@@ -113,17 +120,22 @@ fn weighted_titles_beat_path_and_results_are_bounded() {
 fn readers_see_complete_snapshots_across_background_rebuild() {
     let index = Index::new(vec![item(Kind::File, "old", "old")]);
     let reader = index.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let writer = barrier.clone();
     let job = std::thread::spawn(move || {
         index.rebuild(|| {
-            rx.recv().unwrap();
+            // 先确认写线程已进入构建，再等读线程读完旧快照才允许发布。
+            writer.wait();
+            writer.wait();
             (0..30)
                 .map(|i| item(Kind::File, "new", &i.to_string()))
                 .collect()
         })
     });
-    assert_eq!(reader.top("")[0].title, "old");
-    tx.send(()).unwrap();
+    barrier.wait();
+    let during = reader.top("");
+    barrier.wait();
+    assert_eq!(during[0].title, "old");
     job.join().unwrap();
     assert_eq!(reader.top("").len(), 20);
     assert_eq!(reader.search("new", 50).len(), 30);
@@ -190,4 +202,44 @@ fn large_index_finds_chinese_and_fuzzy_titles() {
         eprintln!("{query} {:?}", start.elapsed());
         assert_eq!(hits.len(), if query == "49999" { 1 } else { 20 });
     }
+}
+
+#[test]
+fn start_menu_keeps_same_titles_from_distinct_vendors() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "user/Alpha/Editor.lnk",
+        "public/ALPHA/EDITOR.LNK",
+        "public/Beta/Editor.lnk",
+    ] {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let apps = Platform::Windows.apps(&[dir.path().join("user"), dir.path().join("public")]);
+    assert_eq!(apps.len(), 2);
+    for name in ["user/Alpha/Editor.lnk", "public/Beta/Editor.lnk"] {
+        assert!(
+            apps.iter()
+                .any(|i| i.launch_target == dir.path().join(name))
+        );
+    }
+}
+
+#[test]
+fn mixed_case_desktop_entry_is_discovered_and_launched_consistently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tool.Desktop");
+    fs::write(
+        &path,
+        "[Desktop Entry]\nName=Tool\nType=Application\nExec=tool",
+    )
+    .unwrap();
+    let apps = Platform::Linux.apps(&[dir.path().into()]);
+    assert_eq!(apps.len(), 1);
+    launch_with(&apps[0], |action| {
+        assert_eq!(action, OpenAction::Desktop(path));
+        Ok(())
+    })
+    .unwrap();
 }
