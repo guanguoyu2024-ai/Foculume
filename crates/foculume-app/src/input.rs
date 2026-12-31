@@ -1,4 +1,4 @@
-use super::Panel;
+use super::{Panel, theme};
 use gpui::*;
 use std::ops::Range;
 
@@ -101,7 +101,7 @@ impl Panel {
                     len: display.len(),
                     font: style.font(),
                     color: if text.is_empty() {
-                        rgb(0x96a1b4).into()
+                        theme::color(theme::TEXT_MUTED).into()
                     } else {
                         style.color
                     },
@@ -124,10 +124,10 @@ impl Panel {
                 let mut rect = range_bounds(&text, selected, bounds, |n| line.x_for_index(n));
                 if focus.is_focused(window) {
                     let color = if rect.size.width == px(0.) {
-                        rect.size.width = px(1.5);
-                        rgb(0xaac6ff)
+                        rect.size.width = px(2.);
+                        theme::color(theme::INPUT_CARET)
                     } else {
-                        rgb(0x314769)
+                        theme::color_alpha(theme::INPUT_SELECTION_BG)
                     };
                     window.paint_quad(fill(rect, color));
                 }
