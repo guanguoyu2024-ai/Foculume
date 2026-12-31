@@ -4,3 +4,6 @@ resolver = "3"
 
 [profile.dev]
 debug = 0
+
+[patch.crates-io]
+xattr = { path = "compat/xattr" }
