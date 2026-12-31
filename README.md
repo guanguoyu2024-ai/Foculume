@@ -4,13 +4,24 @@
 
 Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
 
+## 下载与发布
+
+可直接前往 [GitHub Releases](https://github.com/guanguoyu2024-ai/Foculume/releases) 下载三平台预构建产物（推送 `v*` 标签后由工作流自动构建并附带 `SHA256SUMS.txt` 校验文件）：
+
+- **Windows (x64)**：`foculume-<ver>-windows-x64.exe`（免安装单文件）或 `foculume-<ver>-windows-x64.zip`（含可执行文件、说明与开源协议）。
+- **macOS (Apple Silicon / arm64)**：`foculume-<ver>-macos-arm64.dmg`，打开后将 `Foculume.app` 拖入 `Applications` 即可。
+- **Linux (x64)**：`foculume-<ver>-linux-x64.tar.gz`，解压后运行 `foculume-app`（托盘功能需系统提供 GTK3 与 Ayatana AppIndicator 支持）。
+
+macOS 版本当前尚未进行 Apple 公证与代码签名，首次打开若系统提示无法验证开发者或文件已损坏，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Foculume.app`。
+
 ## 包目录与职责
 
 ```text
 Foculume/                                         # 跨平台本地搜索工具
 ├── .github/                                      # GitHub 项目配置
 │   └── workflows/                                # 自动化工作流
-│       └── ci.yml                                # 三平台格式、静态检查、测试与仓库一致性验证
+│       ├── ci.yml                                # 三平台格式、静态检查、测试与仓库一致性验证
+│       └── release.yml                           # 标签触发的三平台自动构建、打包与 Release 发布
 ├── .gitignore                                    # 排除构建产物和本地配置
 ├── AGENTS.md                                     # 工程约定与提交前门禁
 ├── CLAUDE.md                                     # 与 AGENTS.md 保持字节一致的工程规则
