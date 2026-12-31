@@ -55,7 +55,7 @@ struct Panel {
     usage: Arc<Mutex<Usage>>,
     history: History,
     writes: std::sync::mpsc::Sender<clipboard::Write>,
-    selected: usize,
+    selected: Option<usize>,
     index: Option<Index>,
     pending: Option<Task<()>>,
     opening: opening::Opening,
@@ -66,10 +66,14 @@ struct Panel {
 impl Panel {
     fn search(&mut self, cx: &mut Context<Self>) {
         self.opening.invalidate();
-        self.selected = 0;
+        self.selected = Some(0);
         self.error = None;
         self.results.clear();
         cx.notify();
+        self.query(false, cx);
+    }
+
+    fn query(&mut self, refresh_history: bool, cx: &mut Context<Self>) {
         let index = self.index.clone();
         let query = self.input.text.clone();
         let usage = self.usage.clone();
@@ -112,6 +116,10 @@ impl Panel {
                 })
                 .await;
             let _ = panel.update(cx, |panel, cx| {
+                if refresh_history {
+                    // 以结果到达时的选择为准，避免覆盖等待期间的方向键操作。
+                    panel.selected = refreshed_selection(&panel.results, panel.selected, &results);
+                }
                 panel.results = results;
                 cx.notify();
             });
@@ -141,8 +149,14 @@ impl Panel {
             return;
         }
         match event.keystroke.key.as_str() {
-            "up" => self.selected = self.selected.saturating_sub(1),
-            "down" => self.selected = (self.selected + 1).min(self.results.len().saturating_sub(1)),
+            "up" => self.selected = Some(self.selected.unwrap_or_default().saturating_sub(1)),
+            "down" => {
+                self.selected = Some(
+                    self.selected
+                        .map_or(0, |i| i + 1)
+                        .min(self.results.len().saturating_sub(1)),
+                )
+            }
             "backspace" => {
                 self.input.backspace();
                 self.search(cx);
@@ -153,7 +167,12 @@ impl Panel {
                 self.search(cx);
             }
             "enter" if !event.is_held => {
-                let Some(item) = self.results.get(self.selected).cloned() else {
+                let Some(item) = selected_row(
+                    &self.results,
+                    self.selected,
+                    self.input.text.starts_with("cb ").then_some(&self.history),
+                )
+                .cloned() else {
                     return;
                 };
                 let reveal = event.keystroke.modifiers.control
@@ -279,12 +298,14 @@ impl Render for Panel {
             "正在建立索引…"
         } else if self.opening.active() {
             "正在打开…"
+        } else if self.selected.is_none() {
+            "原条目已移除，请用方向键重新选择"
         } else if self.results.is_empty() {
             "未找到匹配项"
         } else {
             ""
         };
-        let start = self.selected.saturating_sub(6);
+        let start = self.selected.unwrap_or_default().saturating_sub(6);
         div()
             .size_full()
             .flex()
@@ -328,7 +349,7 @@ impl Render for Panel {
                                 .px_3()
                                 .h(px(44.))
                                 .rounded_md()
-                                .when(i == self.selected, |d| d.bg(rgb(0x314769)))
+                                .when(Some(i) == self.selected, |d| d.bg(rgb(0x314769)))
                                 .child(
                                     div()
                                         .text_xs()
@@ -404,8 +425,8 @@ fn main() {
                         if panel
                             .update(cx, |panel: &mut Panel, cx| {
                                 panel.history.push(&text);
-                                if panel.input.text.starts_with("cb ") && !panel.opening.active() {
-                                    panel.search(cx);
+                                if panel.input.text.starts_with("cb ") {
+                                    panel.query(true, cx);
                                 }
                             })
                             .is_err()
@@ -423,7 +444,7 @@ fn main() {
                         .await;
                     let _ = panel.update(cx, |panel: &mut Panel, cx| {
                         panel.index = Some(index);
-                        if !panel.opening.active() {
+                        if !panel.opening.active() && !panel.input.text.starts_with("cb ") {
                             panel.search(cx);
                         }
                     });
@@ -436,7 +457,7 @@ fn main() {
                     history: History::default(),
                     input: input::Input::default(),
                     results: Vec::new(),
-                    selected: 0,
+                    selected: Some(0),
                     index: None,
                     pending: None,
                     opening: opening::Opening::default(),
@@ -486,4 +507,66 @@ fn main() {
             .detach();
         }
     });
+}
+
+fn selected_row<'a>(
+    rows: &'a [Row],
+    selected: Option<usize>,
+    history: Option<&History>,
+) -> Option<&'a Row> {
+    let row = rows.get(selected?)?;
+    // 刷新结果到达前列表仍显示旧快照，回车时也要阻止已淘汰条目回写。
+    if let (Some(history), Action::Copy(text)) = (history, &row.action)
+        && !history.contains(text)
+    {
+        return None;
+    }
+    Some(row)
+}
+
+fn refreshed_selection(old: &[Row], selected: Option<usize>, new: &[Row]) -> Option<usize> {
+    let i = selected?;
+    if old.is_empty() {
+        return Some(0);
+    }
+    // 摘要可能相同。原文被淘汰后取消选择，防止回车误写同位置的新内容。
+    let Action::Copy(value) = &old.get(i)?.action else {
+        return None;
+    };
+    new.iter()
+        .position(|row| matches!(&row.action,Action::Copy(text) if text==value))
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::{History, Row, preview, refreshed_selection, selected_row};
+    #[test]
+    fn clipboard_refresh_preserves_full_value_or_disarms_enter() {
+        let mut history = History::default();
+        let rows = |h: &History| {
+            h.search("match")
+                .into_iter()
+                .map(|s| Row::copy("剪贴板", preview(s), s.into()))
+                .collect::<Vec<_>>()
+        };
+        let prefix = "match".repeat(20);
+        let chosen = format!("{prefix}A");
+        history.push(&chosen);
+        history.push(&format!("{prefix}B"));
+        let old = rows(&history);
+        history.push("unrelated");
+        assert_eq!(refreshed_selection(&old, Some(1), &rows(&history)), Some(1));
+        history.push("match new");
+        assert_eq!(refreshed_selection(&old, Some(1), &rows(&history)), Some(2));
+        history.push(&chosen);
+        let reordered = rows(&history);
+        assert_eq!(refreshed_selection(&old, Some(1), &reordered), Some(0));
+        for n in 0..100 {
+            history.push(&format!("match {n}"));
+        }
+        let after = rows(&history);
+        assert!(selected_row(&reordered, Some(0), Some(&history)).is_none());
+        assert_eq!(refreshed_selection(&reordered, Some(0), &after), None);
+        assert_eq!(refreshed_selection(&after, None, &after), None);
+    }
 }

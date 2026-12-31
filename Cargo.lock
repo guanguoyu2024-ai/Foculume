@@ -1773,6 +1773,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "async-channel 2.5.0",
+ "clipboard-win",
  "foculume-core",
  "global-hotkey",
  "gpui",

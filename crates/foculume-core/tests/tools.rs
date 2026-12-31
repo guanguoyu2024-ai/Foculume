@@ -89,3 +89,42 @@ fn reveal_preserves_paths_as_distinct_arguments() {
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
     }
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn non_unicode_launch_does_not_poison_existing_or_future_records() {
+    use std::{ffi::OsString, path::Path};
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    std::fs::write(&path, br#"{"old":[2,100]}"#).unwrap();
+    let mut usage = Usage::load(path.clone());
+    usage.record(Path::new(&invalid), 100).unwrap();
+    assert!(usage.score(Path::new(&invalid), 100) > 0);
+    usage.record(Path::new("new"), 100).unwrap();
+    let loaded = Usage::load(path);
+    assert_eq!(loaded.score(Path::new("new"), 100), 1_000_000);
+    assert_eq!(loaded.score(Path::new("old"), 100), 2_000_000);
+}
+
+#[test]
+fn recording_replaces_the_file_without_mutating_an_existing_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let snapshot = dir.path().join("snapshot");
+    std::fs::write(&path, b"{}").unwrap();
+    std::fs::hard_link(&path, &snapshot).unwrap();
+    Usage::load(path)
+        .record(std::path::Path::new("first"), 100)
+        .unwrap();
+    assert_eq!(std::fs::read(snapshot).unwrap(), b"{}");
+}

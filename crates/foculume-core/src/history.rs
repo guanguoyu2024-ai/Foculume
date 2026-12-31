@@ -9,6 +9,9 @@ impl History {
         self.0.insert(0, text.into());
         self.0.truncate(100);
     }
+    pub fn contains(&self, text: &str) -> bool {
+        self.0.iter().any(|s| s == text)
+    }
     pub fn search(&self, q: &str) -> Vec<&str> {
         let q = q.trim().to_lowercase();
         self.0
