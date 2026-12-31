@@ -40,7 +40,21 @@ pub fn reveal_command(
         Platform::Linux => Command::new("xdg-open"),
     };
     match platform {
-        Platform::Windows => cmd.arg("/select,").arg(path),
+        Platform::Windows => {
+            let clean = path.to_string_lossy().replace('/', "\\");
+            if clean.contains('"') {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "路径包含引号"));
+            }
+            let arg = format!(r#"/select,"{clean}""#);
+            // Explorer 要求开关紧贴带引号的路径，普通 arg 会再次转义引号。
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.raw_arg(arg)
+            }
+            #[cfg(not(windows))]
+            cmd.arg(arg)
+        }
         Platform::Mac => cmd.arg("-R").arg(path),
         Platform::Linux => cmd.arg(
             path.parent()
@@ -54,7 +68,7 @@ pub trait Launcher {
         let LaunchTarget::Path(path) = &item.launch_target else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "包应用没有可定位的目录",
+                "商店或打包应用安装目录受系统保护，无法直接定位",
             ));
         };
         std::fs::metadata(path)?;

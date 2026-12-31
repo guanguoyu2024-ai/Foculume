@@ -77,13 +77,13 @@ fn ranking_and_unicode_highlights_survive_reload() {
     assert_eq!(Usage::load(path).score(&a.id, 100), 1_000_000);
 }
 #[test]
-fn reveal_preserves_paths_as_distinct_arguments() {
+fn reveal_uses_platform_specific_quoting() {
     let path = std::path::Path::new("dir/a b");
     for (platform, name, args) in [
         (
             Platform::Windows,
             "explorer.exe",
-            vec!["/select,", "dir/a b"],
+            vec![r#"/select,"dir\a b""#],
         ),
         (Platform::Mac, "open", vec!["-R", "dir/a b"]),
         (Platform::Linux, "xdg-open", vec!["dir"]),
