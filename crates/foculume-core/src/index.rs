@@ -6,6 +6,49 @@ use nucleo_matcher::{
 use std::{cmp::Reverse, sync::Arc};
 use std::{collections::HashSet, path::PathBuf};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    All,
+    Apps,
+    Documents,
+    Files,
+}
+impl Mode {
+    fn accepts(self, item: &SearchItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Apps => item.kind == Kind::App,
+            Self::Files => item.kind == Kind::File,
+            Self::Documents => {
+                item.kind == Kind::File
+                    && item
+                        .id
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "pdf"
+                                    | "doc"
+                                    | "docx"
+                                    | "xls"
+                                    | "xlsx"
+                                    | "ppt"
+                                    | "pptx"
+                                    | "md"
+                                    | "txt"
+                                    | "rtf"
+                                    | "csv"
+                                    | "odt"
+                                    | "ods"
+                                    | "odp"
+                            )
+                        })
+            }
+        }
+    }
+}
 struct Candidate {
     item: SearchItem,
     title: Utf32String,
@@ -53,6 +96,17 @@ impl Index {
         usage: &crate::Usage,
         now: u64,
     ) -> Vec<(SearchItem, Vec<std::ops::Range<usize>>)> {
+        self.filtered(query, limit, usage, now, Mode::All, || false)
+    }
+    pub fn filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        usage: &crate::Usage,
+        now: u64,
+        mode: Mode,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Vec<(SearchItem, Vec<std::ops::Range<usize>>)> {
         use unicode_segmentation::UnicodeSegmentation;
         if limit == 0 {
             return Vec::new();
@@ -74,6 +128,12 @@ impl Index {
         let mut matcher = Matcher::default();
         let mut hits = Vec::new();
         for (i, c) in snapshot.iter().enumerate() {
+            if i % 128 == 0 && cancelled() {
+                return vec![];
+            }
+            if !mode.accepts(&c.item) {
+                continue;
+            }
             let title = c.title.slice(..);
             let rank = if needle.is_empty() {
                 0
@@ -127,9 +187,11 @@ impl Index {
 
 impl Index {
     pub fn scan(platform: Platform, applications: &[PathBuf], scope: &Scope) -> Self {
+        Self::with_files(platform.apps(applications), scope)
+    }
+    fn with_files(mut items: Vec<SearchItem>, scope: &Scope) -> Self {
         let index = Self::new(Vec::new());
         index.rebuild(|| {
-            let mut items = platform.apps(applications);
             let apps: HashSet<_> = items.iter().map(|i| i.id.clone()).collect();
             items.extend(scope.files().into_iter().filter(|f| !apps.contains(&f.id)));
             items
@@ -144,6 +206,32 @@ impl Index {
         } else {
             Platform::Linux
         };
-        Self::scan(platform, &platform.roots(), &Scope::default())
+        let items = platform.apps(&platform.roots());
+        #[cfg(windows)]
+        let items = crate::discovery::packages(items);
+        Self::with_files(items, &Scope::default())
     }
+}
+
+#[test]
+fn categories_and_cancellation() {
+    let app = SearchItem::new(Kind::App, "a".into(), "a.pdf".into());
+    let doc = SearchItem::new(Kind::File, "b".into(), "b.PDF".into());
+    let mut items = vec![app; 300];
+    items.push(doc);
+    let index = Index::new(items);
+    let run = |mode| index.filtered("", 1, &crate::Usage::default(), 0, mode, || false);
+    assert_eq!(run(Mode::Documents)[0].0.title, "b");
+    assert_eq!(run(Mode::Files)[0].0.title, "b");
+    assert_eq!(run(Mode::Apps)[0].0.title, "a");
+    let mut polls = 0;
+    assert!(
+        index
+            .filtered("", 1, &crate::Usage::default(), 0, Mode::All, || {
+                polls += 1;
+                polls == 2
+            })
+            .is_empty()
+    );
+    assert_eq!(polls, 2);
 }

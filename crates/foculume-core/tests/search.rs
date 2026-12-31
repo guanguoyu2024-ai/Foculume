@@ -51,7 +51,7 @@ fn start_menu_prefers_user_shortcuts_and_ignores_unrelated_files() {
     assert_eq!(apps.len(), 2);
     assert!(apps.iter().any(|i| i.kind == Kind::App
         && i.title == "Editor"
-        && i.launch_target == user.join("Editor.LNK")));
+        && i.launch_target == foculume_core::LaunchTarget::Path(user.join("Editor.LNK"))));
 }
 #[test]
 fn mac_bundles_are_leaf_nodes() {
@@ -92,7 +92,10 @@ fn xdg_user_masks_system_and_actions_do_not_override_names() {
     let apps = Platform::Linux.apps(&roots);
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].title, "Editor");
-    assert_eq!(apps[0].launch_target, roots[1].join("tool.desktop"));
+    assert_eq!(
+        apps[0].launch_target,
+        foculume_core::LaunchTarget::Path(roots[1].join("tool.desktop"))
+    );
 }
 fn item(kind: Kind, title: &str, path: &str) -> SearchItem {
     SearchItem::new(kind, title.into(), PathBuf::from(path))
@@ -228,8 +231,9 @@ fn start_menu_keeps_same_titles_from_distinct_vendors() {
     assert_eq!(apps.len(), 2);
     for name in ["user/Alpha/Editor.lnk", "public/Beta/Editor.lnk"] {
         assert!(
-            apps.iter()
-                .any(|i| i.launch_target == dir.path().join(name))
+            apps.iter().any(
+                |i| i.launch_target == foculume_core::LaunchTarget::Path(dir.path().join(name))
+            )
         );
     }
 }

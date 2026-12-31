@@ -180,3 +180,90 @@ impl Platform {
         }
     }
 }
+
+#[test]
+fn packages_merge_by_id() {
+    let mut apps = vec![SearchItem::new(Kind::App, "Tool".into(), "Tool.lnk".into())];
+    merge_packages(
+        &mut apps,
+        [
+            ("Tool", "Vendor_123!App"),
+            ("Tool", "vendor_123!app"),
+            ("Tool", "Vendor_123!Other"),
+            ("Tool", "desktop"),
+        ],
+    );
+    assert_eq!(apps.len(), 3);
+    assert_ne!(apps[1].id, apps[2].id);
+    crate::launch_with(&apps[1], |a| {
+        assert_eq!(a, crate::OpenAction::Package("Vendor_123!App".into()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        crate::Launcher::reveal(&crate::SystemLauncher, &apps[1])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(any(windows, test))]
+fn merge_packages<'a>(
+    apps: &mut Vec<SearchItem>,
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    let mut seen = HashSet::new();
+    for (name, id) in entries {
+        let Some((family, app)) = id.split_once('!') else {
+            continue;
+        };
+        if family.is_empty()
+            || app.is_empty()
+            || id.contains(['/', '\\', ':'])
+            || !seen.insert(id.to_ascii_lowercase())
+        {
+            continue;
+        }
+        // 虚拟标识使用 Windows 实体文件名无法包含的命名空间，沿用使用记录的路径键。
+        apps.push(SearchItem {
+            id: format!("aumid:{}", id.to_ascii_lowercase()).into(),
+            title: name.into(),
+            subtitle: id.into(),
+            kind: Kind::App,
+            launch_target: crate::LaunchTarget::Package(id.into()),
+        });
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn packages(mut items: Vec<SearchItem>) -> Vec<SearchItem> {
+    use std::os::windows::process::CommandExt;
+    // Shell COM 在独立进程中枚举，避免干扰 GPUI 的 COM 单元。脚本固定，名称和 ID 只作为 JSON 数据读取。
+    const SCRIPT: &str = r#"
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$ErrorActionPreference='Stop'
+$apps=(New-Object -ComObject Shell.Application).Namespace('shell:AppsFolder').Items()
+ConvertTo-Json -Compress -InputObject @($apps | Where-Object Path -match '!' | Select-Object Name,Path)
+"#;
+    let result = std::process::Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output();
+    match result.and_then(|out| {
+        if !out.status.success() {
+            return Err(std::io::Error::other(out.status.to_string()));
+        }
+        serde_json::from_slice::<Vec<std::collections::HashMap<String, String>>>(&out.stdout)
+            .map_err(std::io::Error::other)
+    }) {
+        Ok(entries) => merge_packages(
+            &mut items,
+            entries
+                .iter()
+                .filter_map(|e| Some((e.get("Name")?.as_str(), e.get("Path")?.as_str()))),
+        ),
+        Err(err) => eprintln!("无法枚举 AppsFolder：{err}"),
+    }
+    items
+}

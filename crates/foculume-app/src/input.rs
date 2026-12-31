@@ -36,6 +36,17 @@ fn range_bounds(
 }
 
 impl Input {
+    pub fn changed(&self, last: &str) -> bool {
+        self.marked.is_none() && self.text != last
+    }
+    pub fn select_all(&mut self) {
+        self.selection = 0..self.text.encode_utf16().count()
+    }
+    pub fn selected(&self) -> &str {
+        &self.text[byte_index(&self.text, self.selection.start)
+            ..byte_index(&self.text, self.selection.end)]
+    }
+
     pub fn replace(
         &mut self,
         range: Option<Range<usize>>,
@@ -160,8 +171,10 @@ impl EntityInputHandler for Panel {
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.input.marked.clone()
     }
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.input.marked = None;
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.input.marked.take().is_some() {
+            self.search(cx);
+        }
     }
     fn replace_text_in_range(
         &mut self,
@@ -270,4 +283,22 @@ mod tests {
         assert_eq!(caret.left(), px(43.));
         assert_eq!(caret.size.width, px(0.));
     }
+}
+
+#[::core::prelude::v1::test]
+fn select_replace_compose_and_delete() {
+    let mut input = Input::default();
+    input.replace(None, "A中😀", false, None);
+    input.select_all();
+    assert_eq!(input.selected(), "A中😀");
+    input.replace(None, "pin", true, None);
+    assert!(!input.changed("A中😀"));
+    input.replace(None, "拼😀", false, None);
+    assert!(input.changed("A中😀"));
+    assert!(!input.changed("拼😀"));
+    input.backspace();
+    assert_eq!(input.text, "拼");
+    input.select_all();
+    input.backspace();
+    assert!(input.text.is_empty());
 }
