@@ -49,13 +49,14 @@ impl Input {
         let start = byte_index(&self.text, range.start);
         let end = byte_index(&self.text, range.end).max(start);
         let base = self.text[..start].encode_utf16().count();
-        let clean = text.trim_matches(['\n', '\r']);
-        self.text.replace_range(start..end, clean);
+        // GPUI 单行布局禁止换行，CRLF 也要保留两个 UTF-16 单元，避免移动输入法选区。
+        let clean = text.replace(['\r', '\n'], " ");
+        self.text.replace_range(start..end, &clean);
         let len = clean.encode_utf16().count();
         self.marked = (composing && len != 0).then_some(base..base + len);
         // 组合选区相对于本次预编辑文本，提交后插入点停在替换内容末尾。
         let relative = selected.unwrap_or(len..len);
-        let absolute = |offset| base + clean[..byte_index(clean, offset)].encode_utf16().count();
+        let absolute = |offset| base + clean[..byte_index(&clean, offset)].encode_utf16().count();
         self.selection = absolute(relative.start)..absolute(relative.end.max(relative.start));
         self.layout = None;
     }
@@ -231,6 +232,27 @@ mod tests {
         input.backspace();
         assert_eq!(input.text, "尾");
     }
+    #[test]
+    fn multiline_preedit_preserves_utf16_selection() {
+        let mut input = Input::default();
+        input.replace(None, "😀尾", false, None);
+        input.replace(Some(2..2), "\r甲\r\n😀\n乙\n", true, Some(4..6));
+        assert_eq!(input.text, "😀 甲  😀 乙 尾");
+        assert_eq!(input.marked, Some(2..11));
+        assert_eq!(input.selection, 6..8);
+    }
+
+    #[test]
+    fn multiline_commit_replaces_mark_and_preserves_caret() {
+        let mut input = Input::default();
+        input.replace(None, "前尾", false, None);
+        input.replace(Some(1..1), "拼音", true, None);
+        input.replace(None, "\n甲\r乙\n丙\r\n😀\r", false, None);
+        assert_eq!(input.text, "前 甲 乙 丙  😀 尾");
+        assert_eq!(input.selection, 12..12);
+        assert!(input.marked.is_none());
+    }
+
     #[test]
     fn range_geometry_uses_utf8_glyph_offsets_and_canvas_origin() {
         let bounds = Bounds::new(point(px(15.), px(8.)), size(px(300.), px(24.)));
