@@ -77,6 +77,14 @@ pub trait Launcher {
     fn launch(&self, item: &SearchItem) -> io::Result<()>;
 }
 
+pub(crate) fn is_valid_aumid(id: &str) -> bool {
+    id.split_once('!')
+        .is_some_and(|(family, app)| !family.is_empty() && !app.is_empty() && !app.contains('!'))
+        && !id.contains(['/', '\\', ':', ',', '"'])
+        && !id.contains("..")
+        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 pub struct SystemLauncher;
 impl Launcher for SystemLauncher {
     fn launch(&self, item: &SearchItem) -> io::Result<()> {
@@ -85,6 +93,12 @@ impl Launcher for SystemLauncher {
         }
         launch_with(item, |action| match action {
             OpenAction::Package(id) => {
+                if !is_valid_aumid(&id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "无效的应用标识",
+                    ));
+                }
                 #[cfg(windows)]
                 {
                     std::process::Command::new("explorer.exe")

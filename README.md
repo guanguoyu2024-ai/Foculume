@@ -24,7 +24,7 @@ Foculume/                                         # 跨平台本地搜索工具
 │           └── lib.rs                            # 向 zed-async-tar 转发扩展属性写入接口
 ├── crates/                                       # Rust 工作区成员
 │   ├── foculume-app/                             # 原生桌面应用
-│   │   ├── Cargo.toml                            # 声明 GPUI、热键和剪贴板依赖
+│   │   ├── Cargo.toml                            # 声明 GPUI、热键、剪贴板、托盘和 Linux GTK 依赖
 │   │   └── src/                                  # 桌面交互模块
 │   │       ├── clipboard.rs                      # 采样剪贴板、核验 Windows 排除标记并串行写回
 │   │       ├── input.rs                          # 全选复制、文本编辑、输入法组合与光标定位

@@ -51,6 +51,17 @@ use gpui::{prelude::*, *};
 use foculume_core::{LaunchTarget, Mode};
 use std::sync::atomic::{AtomicU64, Ordering};
 mod tray;
+fn clipboard_query(raw: &str, mode: Mode) -> bool {
+    raw.starts_with("cb ") && parse(raw, mode).0 == Mode::All
+}
+fn calculation(mode: Mode, text: &str) -> Option<String> {
+    if mode == Mode::All {
+        calculate(text)
+    } else {
+        None
+    }
+}
+
 fn parse(text: &str, mode: Mode) -> (Mode, &str) {
     for (prefix, category) in [
         ("app ", Mode::Apps),
@@ -129,7 +140,7 @@ impl Panel {
         let (mode, text) = parse(&self.last, self.mode);
         let query = text.to_owned();
         let usage = self.usage.clone();
-        let history = query.starts_with("cb ").then(|| self.history.clone());
+        let history = clipboard_query(&self.last, self.mode).then(|| self.history.clone());
 
         // 单消费者只保留一个待执行请求，运行中的扫描在下一批检查代次。
         let epoch = self.epoch.clone();
@@ -145,7 +156,7 @@ impl Panel {
                         .collect::<Vec<_>>();
                 }
                 let mut rows = Vec::new();
-                if let Some(value) = calculate(&query) {
+                if let Some(value) = calculation(mode, &query) {
                     rows.push(Row::copy("计算", format!("= {value}"), value));
                 }
                 if let Some(index) = index {
@@ -205,11 +216,13 @@ impl Panel {
             return;
         }
         let mods = event.keystroke.modifiers;
-        let command = if cfg!(target_os = "macos") {
-            mods.platform
-        } else {
-            mods.control
-        };
+        let command = !mods.alt
+            && !mods.shift
+            && if cfg!(target_os = "macos") {
+                mods.platform && !mods.control
+            } else {
+                mods.control && !mods.platform
+            };
         match event.keystroke.key.as_str() {
             "a" if command => self.input.select_all(),
             "c" if command => {
@@ -277,10 +290,7 @@ impl Panel {
                 let Some(item) = selected_row(
                     &self.results,
                     self.selected,
-                    self.input
-                        .text
-                        .starts_with("cb ")
-                        .then_some(self.history.as_ref()),
+                    clipboard_query(&self.last, self.mode).then_some(self.history.as_ref()),
                 )
                 .cloned() else {
                     return;
@@ -460,7 +470,13 @@ impl Render for Panel {
                                 Mode::Files => "仅文件",
                             }),
                     )
-                    .child(self.input_element(cx)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.input_element(cx)),
+                    ),
             )
             .child(
                 div()
@@ -561,7 +577,7 @@ fn main() {
                         if panel
                             .update(cx, |panel: &mut Panel, cx| {
                                 Arc::make_mut(&mut panel.history).push(&text);
-                                if panel.last.starts_with("cb ") {
+                                if clipboard_query(&panel.last, panel.mode) {
                                     panel.query(cx);
                                 }
                             })
@@ -611,7 +627,7 @@ fn main() {
                         .await;
                     let _ = panel.update(cx, |panel: &mut Panel, cx| {
                         panel.index = Some(index);
-                        if !panel.opening.active() && !panel.last.starts_with("cb ") {
+                        if !panel.opening.active() && !clipboard_query(&panel.last, panel.mode) {
                             panel.query(cx);
                         }
                     });
@@ -865,4 +881,19 @@ fn enter_only_opens_current_results() {
     assert_eq!(enter(":quit ", true), Enter::Wait);
     assert_eq!(enter("app :quit", false), Enter::Open);
     assert_eq!(enter("abc", true), Enter::Wait);
+}
+
+#[::core::prelude::v1::test]
+fn category_prefix_never_reinterprets_clipboard() {
+    assert!(!clipboard_query("app cb test", Mode::All));
+    assert!(clipboard_query("cb test", Mode::All));
+    assert!(clipboard_query("cb test", Mode::Apps));
+}
+#[::core::prelude::v1::test]
+fn category_search_excludes_calculations() {
+    for raw in ["1+2", "doc 1+2", "file 1+2"] {
+        let (mode, text) = parse(raw, Mode::Apps);
+        assert_eq!(calculation(mode, text), None);
+    }
+    assert_eq!(calculation(Mode::All, "1+2").as_deref(), Some("3"));
 }

@@ -215,12 +215,8 @@ fn merge_packages<'a>(
 ) {
     let mut seen = HashSet::new();
     for (name, id) in entries {
-        let Some((family, app)) = id.split_once('!') else {
-            continue;
-        };
-        if family.is_empty()
-            || app.is_empty()
-            || id.contains(['/', '\\', ':'])
+        if name.trim().is_empty()
+            || !crate::launch::is_valid_aumid(id)
             || !seen.insert(id.to_ascii_lowercase())
         {
             continue;
@@ -246,24 +242,141 @@ $ErrorActionPreference='Stop'
 $apps=(New-Object -ComObject Shell.Application).Namespace('shell:AppsFolder').Items()
 ConvertTo-Json -Compress -InputObject @($apps | Where-Object Path -match '!' | Select-Object Name,Path)
 "#;
-    let result = std::process::Command::new("powershell.exe")
+    let mut command = std::process::Command::new("powershell.exe");
+    command
         .creation_flags(0x08000000)
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output();
-    match result.and_then(|out| {
-        if !out.status.success() {
-            return Err(std::io::Error::other(out.status.to_string()));
-        }
-        serde_json::from_slice::<Vec<std::collections::HashMap<String, String>>>(&out.stdout)
-            .map_err(std::io::Error::other)
-    }) {
-        Ok(entries) => merge_packages(
-            &mut items,
-            entries
-                .iter()
-                .filter_map(|e| Some((e.get("Name")?.as_str(), e.get("Path")?.as_str()))),
-        ),
-        Err(err) => eprintln!("无法枚举 AppsFolder：{err}"),
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    if let Err(err) = bounded_output(&mut command, std::time::Duration::from_secs(8))
+        .and_then(|bytes| read_packages(&mut items, &bytes).map_err(std::io::Error::other))
+    {
+        eprintln!("无法枚举 AppsFolder：{err}");
     }
     items
+}
+
+#[cfg(any(windows, test))]
+fn read_packages(items: &mut Vec<SearchItem>, bytes: &[u8]) -> serde_json::Result<()> {
+    type Entry = std::collections::HashMap<String, Option<String>>;
+    let entries = serde_json::from_slice::<Vec<Option<Entry>>>(bytes)?;
+    merge_packages(
+        items,
+        entries
+            .iter()
+            .flatten()
+            .filter_map(|e| Some((e.get("Name")?.as_deref()?, e.get("Path")?.as_deref()?))),
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn bounded_output(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::{
+        io::{self, Read},
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let start = Instant::now();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    // 两条管道必须并发排空，否则输出超过管道容量时子进程无法退出。
+    let output = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let errors = thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if output.is_finished() && errors.is_finished() => {
+                if !status.success() {
+                    return Err(io::Error::other(status.to_string()));
+                }
+                errors
+                    .join()
+                    .map_err(|_| io::Error::other("读取标准错误失败"))??;
+                return output
+                    .join()
+                    .map_err(|_| io::Error::other("读取应用列表失败"))?;
+            }
+            Ok(_) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+            result => {
+                // 异常扩展可能让后代进程持有管道，超时后只回收直接子进程，不能无限等待读线程。
+                let _ = child.kill();
+                child.wait()?;
+                return Err(result.err().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "AppsFolder 枚举超时")
+                }));
+            }
+        }
+    }
+}
+#[test]
+fn hung_enumeration_times_out() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    #[cfg(windows)]
+    let mut cmd = Command::new("powershell.exe");
+    #[cfg(windows)]
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 2"]);
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("sleep");
+    #[cfg(not(windows))]
+    cmd.arg("2");
+    let start = Instant::now();
+    assert_eq!(
+        bounded_output(&mut cmd, Duration::from_millis(100))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+#[test]
+fn corrupt_rows_do_not_hide_valid_packages() {
+    let mut items = vec![];
+    let bytes = br#"[
+        null, {"Name":null,"Path":"a!b"}, {"Name":"  ","Path":"a!b"},
+        {"Name":"bad","Path":null}, {"Name":"bad","Path":" "},
+        {"Name":"Valid","Path":"a!b"}
+    ]"#;
+    read_packages(&mut items, bytes).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Valid");
+}
+#[test]
+fn invalid_ids_are_rejected_before_launch() {
+    use crate::{LaunchTarget, Launcher, SystemLauncher};
+    for id in [
+        "a!b,c",
+        "a!b c",
+        "a!\"b",
+        "a!b\u{7f}",
+        "a!..b",
+        "!b",
+        "a!",
+        "a:b!c",
+        "a/b!c",
+        "a\\b!c",
+        "a!b!c",
+    ] {
+        let mut items = vec![];
+        merge_packages(&mut items, [("Invalid", id)]);
+        assert!(items.is_empty(), "{id:?}");
+        let mut item = SearchItem::new(Kind::App, "Invalid".into(), PathBuf::new());
+        item.launch_target = LaunchTarget::Package(id.into());
+        assert_eq!(
+            SystemLauncher.launch(&item).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 }
