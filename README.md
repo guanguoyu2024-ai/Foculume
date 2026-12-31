@@ -2,6 +2,8 @@
 
 极速、极简的跨平台本地文件与应用聚焦搜索工具（纯 Rust 原生 GUI）。
 
+Ctrl（macOS 用 Cmd）+ A 全选、C 复制、1/2/3/4 切换全部、仅应用、仅文档、仅文件。单次查询可用 `app `、`doc `、`file ` 前缀。Esc 先退出分类，再隐藏窗口。输入 `:quit` 回车或使用托盘菜单退出。Linux 托盘依赖 GTK3、Ayatana AppIndicator 和桌面的指示器支持。Windows 通过系统 PowerShell 枚举 AppsFolder，包应用不支持定位目录。
+
 ## 包目录与职责
 
 ```text
@@ -24,20 +26,21 @@ Foculume/                                         # 跨平台本地搜索工具
 │           └── lib.rs                            # 向 zed-async-tar 转发扩展属性写入接口
 ├── crates/                                       # Rust 工作区成员
 │   ├── foculume-app/                             # 原生桌面应用
-│   │   ├── Cargo.toml                            # 声明 GPUI、热键和剪贴板依赖
+│   │   ├── Cargo.toml                            # 声明 GPUI、热键、剪贴板、托盘和 Linux GTK 依赖
 │   │   └── src/                                  # 桌面交互模块
 │   │       ├── clipboard.rs                      # 采样剪贴板、核验 Windows 排除标记并串行写回
-│   │       ├── input.rs                          # 文本编辑、输入法组合与光标定位
-│   │       ├── main.rs                           # 管理窗口、热键、结果选择与刷新，后台记录启动事件
-│   │       └── opening.rs                        # 隔离异步请求并测试过期回调
+│   │       ├── input.rs                          # 全选复制、文本编辑、输入法组合与光标定位
+│   │       ├── main.rs                           # 管理窗口、分类、可取消查询与热键、结果选择与刷新，后台记录启动事件
+│   │       ├── opening.rs                        # 隔离异步请求并测试过期回调
+│   │       └── tray.rs                           # 创建托盘和菜单，转发显示与退出事件
 │   └── foculume-core/                            # 无 GUI 依赖的核心引擎
 │       ├── Cargo.toml                            # 声明索引、启动和存储依赖
 │       ├── src/                                  # 核心功能模块
 │       │   ├── calculator.rs                     # 解析数学表达式并格式化结果
-│       │   ├── discovery.rs                      # 发现各平台应用和指定范围内的文件
+│       │   ├── discovery.rs                      # 合并 Windows 包应用，发现各平台应用和指定范围内的文件
 │       │   ├── history.rs                        # 管理内存剪贴板历史、摘要与检索
-│       │   ├── index.rs                          # 构建索引快照、排序和计算高亮区间
-│       │   ├── launch.rs                         # 启动条目或在文件管理器中定位
+│       │   ├── index.rs                          # 构建索引快照、分块过滤、排序和计算高亮区间
+│       │   ├── launch.rs                         # 启动实体和虚拟条目或在文件管理器中定位
 │       │   ├── lib.rs                            # 定义搜索条目与公开核心接口
 │       │   └── usage.rs                          # 跨进程合并使用增量、原子保存并计算衰减分数
 │       └── tests/                                # 核心库集成测试
@@ -47,7 +50,8 @@ Foculume/                                         # 跨平台本地搜索工具
     └── superpowers/                              # 项目设计与实施记录
         └── plans/                                # 分阶段实施计划
             ├── 2026-12-31-phase1-mvp.md          # 第一阶段最小可用版本计划
-            └── 2026-12-31-phase2-experience-and-tools.md # 第二阶段体验升级、工具与验收计划
+            ├── 2026-12-31-phase2-experience-and-tools.md # 第二阶段体验升级、工具与验收计划
+            └── 2026-12-31-phase3-bugfix-and-ux.md # 第三阶段卡顿、漏索与交互升级计划
 ```
 
 ## 剪贴板与隐私

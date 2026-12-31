@@ -1,10 +1,11 @@
-use crate::{Kind, SearchItem};
+use crate::{Kind, LaunchTarget, SearchItem};
 use std::io;
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenAction {
     Default(PathBuf),
+    Package(String),
     Desktop(PathBuf),
 }
 
@@ -12,7 +13,10 @@ pub fn launch_with(
     item: &SearchItem,
     run: impl FnOnce(OpenAction) -> io::Result<()>,
 ) -> io::Result<()> {
-    let path = item.launch_target.clone();
+    let path = match item.launch_target.clone() {
+        LaunchTarget::Path(p) => p,
+        LaunchTarget::Package(id) => return run(OpenAction::Package(id)),
+    };
     if item.kind == Kind::App
         && path
             .extension()
@@ -47,7 +51,12 @@ pub fn reveal_command(
 }
 pub trait Launcher {
     fn reveal(&self, item: &SearchItem) -> io::Result<()> {
-        let path = &item.launch_target;
+        let LaunchTarget::Path(path) = &item.launch_target else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "包应用没有可定位的目录",
+            ));
+        };
         std::fs::metadata(path)?;
         let platform = if cfg!(windows) {
             crate::Platform::Windows
@@ -68,11 +77,40 @@ pub trait Launcher {
     fn launch(&self, item: &SearchItem) -> io::Result<()>;
 }
 
+pub(crate) fn is_valid_aumid(id: &str) -> bool {
+    id.split_once('!')
+        .is_some_and(|(family, app)| !family.is_empty() && !app.is_empty() && !app.contains('!'))
+        && !id.contains(['/', '\\', ':', ',', '"'])
+        && !id.contains("..")
+        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 pub struct SystemLauncher;
 impl Launcher for SystemLauncher {
     fn launch(&self, item: &SearchItem) -> io::Result<()> {
-        std::fs::metadata(&item.launch_target)?;
+        if let LaunchTarget::Path(path) = &item.launch_target {
+            std::fs::metadata(path)?;
+        }
         launch_with(item, |action| match action {
+            OpenAction::Package(id) => {
+                if !is_valid_aumid(&id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "无效的应用标识",
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    std::process::Command::new("explorer.exe")
+                        .arg(format!(r"shell:AppsFolder\{id}"))
+                        .spawn()?;
+                    Ok(())
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(io::Error::new(io::ErrorKind::Unsupported, id))
+                }
+            }
             OpenAction::Default(path) => open::that(path),
             // 让桌面环境解析 Exec 占位符和引号，避免将桌面入口拼成 shell 命令。
             OpenAction::Desktop(path) => {

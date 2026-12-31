@@ -48,58 +48,125 @@ use global_hotkey::{
 };
 use gpui::{prelude::*, *};
 
+use foculume_core::{LaunchTarget, Mode};
+use std::sync::atomic::{AtomicU64, Ordering};
+mod tray;
+fn clipboard_query(raw: &str, mode: Mode) -> bool {
+    raw.starts_with("cb ") && parse(raw, mode).0 == Mode::All
+}
+fn calculation(mode: Mode, text: &str) -> Option<String> {
+    if mode == Mode::All {
+        calculate(text)
+    } else {
+        None
+    }
+}
+
+fn parse(text: &str, mode: Mode) -> (Mode, &str) {
+    for (prefix, category) in [
+        ("app ", Mode::Apps),
+        ("doc ", Mode::Documents),
+        ("file ", Mode::Files),
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return (category, rest);
+        }
+    }
+    if text.starts_with("cb ") || text.starts_with('=') {
+        (Mode::All, text)
+    } else {
+        (mode, text)
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Enter {
+    Quit,
+    Wait,
+    Open,
+}
+fn enter(text: &str, dirty: bool) -> Enter {
+    if text == ":quit" {
+        Enter::Quit
+    } else if dirty {
+        Enter::Wait
+    } else {
+        Enter::Open
+    }
+}
+type Job = (u64, Box<dyn FnOnce() -> Vec<Row> + Send>);
 struct Panel {
     focus: FocusHandle,
     input: input::Input,
     results: Vec<Row>,
     usage: Arc<Usage>,
     launches: mpsc::Sender<(std::path::PathBuf, u64)>,
-    history: History,
+    history: Arc<History>,
     writes: std::sync::mpsc::Sender<clipboard::Write>,
     selected: Option<usize>,
     manual_selection: bool,
     index: Option<Index>,
-    pending: Option<Task<()>>,
+    jobs: async_channel::Sender<Job>,
+    epoch: Arc<AtomicU64>,
+    dirty: bool,
+    last: String,
+    mode: Mode,
     opening: opening::Opening,
     error: Option<String>,
     shortcut: bool,
+    hidden: bool,
 }
 
 impl Panel {
     fn search(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if !self.input.changed(&self.last) {
+            return;
+        }
+        self.refresh(cx);
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.last.clone_from(&self.input.text);
+        self.dirty = true;
         self.opening.invalidate();
         self.selected = Some(0);
         self.manual_selection = false;
         self.error = None;
-        self.results.clear();
-        cx.notify();
+
         self.query(cx);
     }
 
-    fn query(&mut self, cx: &mut Context<Self>) {
+    fn query(&mut self, _: &mut Context<Self>) {
         let index = self.index.clone();
-        let query = self.input.text.clone();
+        let (mode, text) = parse(&self.last, self.mode);
+        let query = text.to_owned();
         let usage = self.usage.clone();
-        let history = query.starts_with("cb ").then(|| self.history.clone());
-        // 每次替换任务都会取消旧响应，避免慢查询覆盖新输入。
-        self.pending = Some(cx.spawn(async move |panel, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(history) = history {
-                        return history
-                            .search(&query[3..])
+        let history = clipboard_query(&self.last, self.mode).then(|| self.history.clone());
+
+        // 单消费者只保留一个待执行请求，运行中的扫描在下一批检查代次。
+        let epoch = self.epoch.clone();
+        let id = epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.jobs.force_send((
+            id,
+            Box::new(move || {
+                if let Some(history) = history {
+                    return history
+                        .search(&query[3..])
+                        .into_iter()
+                        .map(|s| Row::copy("剪贴板", preview(s), s.into()))
+                        .collect::<Vec<_>>();
+                }
+                let mut rows = Vec::new();
+                if let Some(value) = calculation(mode, &query) {
+                    rows.push(Row::copy("计算", format!("= {value}"), value));
+                }
+                if let Some(index) = index {
+                    rows.extend(
+                        index
+                            .filtered(&query, 20, &usage, now(), mode, || {
+                                epoch.load(Ordering::Relaxed) != id
+                            })
                             .into_iter()
-                            .map(|s| Row::copy("剪贴板", preview(s), s.into()))
-                            .collect::<Vec<_>>();
-                    }
-                    let mut rows = Vec::new();
-                    if let Some(value) = calculate(&query) {
-                        rows.push(Row::copy("计算", format!("= {value}"), value));
-                    }
-                    if let Some(index) = index {
-                        rows.extend(index.ranked(&query, 20, &usage, now()).into_iter().map(
-                            |(item, ranges)| Row {
+                            .map(|(item, ranges)| Row {
                                 label: if item.kind == Kind::App {
                                     "应用"
                                 } else {
@@ -109,29 +176,26 @@ impl Panel {
                                 subtitle: item.subtitle.clone(),
                                 ranges,
                                 action: Action::Open(item),
-                            },
-                        ));
-                    }
-                    rows
-                })
-                .await;
-            let _ = panel.update(cx, |panel, cx| {
-                // 排序期间仍可操作方向键，必须按回调执行时的选择重新定位。
-                panel.selected = selection_after_query(
-                    &panel.results,
-                    panel.selected,
-                    &results,
-                    panel.manual_selection,
-                );
-                panel.results = results;
-                cx.notify();
-            });
-        }));
+                            }),
+                    );
+                }
+                rows
+            }),
+        ));
     }
-
+    fn switch(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let text = parse(&self.input.text, self.mode).1.to_owned();
+        self.input.select_all();
+        self.input.replace(None, &text, false, None);
+        self.mode = mode;
+        self.refresh(cx);
+    }
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden = true;
         self.input = Default::default();
-        self.search(cx);
+        self.mode = Mode::All;
+        self.refresh(cx);
+        cx.notify();
         // 热键冲突时保留任务栏恢复入口。
         if !self.shortcut {
             window.minimize_window();
@@ -151,7 +215,42 @@ impl Panel {
         if self.input.marked.is_some() {
             return;
         }
+        let mods = event.keystroke.modifiers;
+        let command = !mods.alt
+            && !mods.shift
+            && if cfg!(target_os = "macos") {
+                mods.platform && !mods.control
+            } else {
+                mods.control && !mods.platform
+            };
         match event.keystroke.key.as_str() {
+            "a" if command => self.input.select_all(),
+            "c" if command => {
+                let value = self.input.selected();
+                if !value.is_empty() {
+                    let (tx, rx) = async_channel::bounded(1);
+                    let _ = self.writes.send((value.to_owned(), tx));
+                    cx.spawn(async move |panel, cx| {
+                        if !matches!(rx.recv().await, Ok(Ok(()))) {
+                            let _ = panel.update(cx, |p, cx| {
+                                p.error = Some("复制失败".into());
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+            key @ ("1" | "2" | "3" | "4") if command => self.switch(
+                match key {
+                    "1" => Mode::All,
+                    "2" => Mode::Apps,
+                    "3" => Mode::Documents,
+                    _ => Mode::Files,
+                },
+                cx,
+            ),
+            "up" | "down" if self.dirty => return,
             key @ ("up" | "down") => {
                 let next = if key == "up" {
                     self.selected.unwrap_or_default().saturating_sub(1)
@@ -165,25 +264,49 @@ impl Panel {
             }
             "backspace" => {
                 self.input.backspace();
+                cx.stop_propagation();
                 self.search(cx);
+                return;
             }
-            "escape" if self.input.text.is_empty() => self.hide(window, cx),
+            "escape"
+                if self.mode != Mode::All || parse(&self.input.text, self.mode).0 != Mode::All =>
+            {
+                self.switch(Mode::All, cx)
+            }
             "escape" => {
-                self.input = Default::default();
-                self.search(cx);
+                cx.stop_propagation();
+                self.hide(window, cx);
+                return;
             }
             "enter" if !event.is_held => {
+                match enter(&self.input.text, self.dirty) {
+                    Enter::Quit => {
+                        cx.quit();
+                        return;
+                    }
+                    Enter::Wait => return,
+                    Enter::Open => {}
+                }
                 let Some(item) = selected_row(
                     &self.results,
                     self.selected,
-                    self.input.text.starts_with("cb ").then_some(&self.history),
+                    clipboard_query(&self.last, self.mode).then_some(self.history.as_ref()),
                 )
                 .cloned() else {
                     return;
                 };
                 let reveal = event.keystroke.modifiers.control
                     || (cfg!(target_os = "macos") && event.keystroke.modifiers.platform);
-                if reveal && matches!(item.action, Action::Copy(_)) {
+                if reveal
+                    && matches!(
+                        &item.action,
+                        Action::Copy(_)
+                            | Action::Open(SearchItem {
+                                launch_target: LaunchTarget::Package(_),
+                                ..
+                            })
+                    )
+                {
                     return;
                 }
                 let Some(id) = self.opening.begin() else {
@@ -298,10 +421,12 @@ impl Render for Panel {
         let hint = if !self.shortcut {
             "Alt+Space 不可用 · 最小化后从任务栏恢复"
         } else {
-            "↑ ↓ 选择    Enter 打开或复制    Ctrl/⌘+Enter 定位    cb 搜索剪贴板    Esc 清空"
+            "↑ ↓ 选择    Enter 打开或复制    Ctrl/⌘+Enter 定位    cb 搜索剪贴板    Esc 返回或隐藏"
         };
         let status = if self.index.is_none() {
             "正在建立索引…"
+        } else if self.dirty {
+            "搜索中…"
         } else if self.opening.active() {
             "正在打开…"
         } else if self.selected.is_none() {
@@ -330,7 +455,28 @@ impl Render for Panel {
                     .items_center()
                     .text_xl()
                     .overflow_hidden()
-                    .child(self.input_element(cx)),
+                    .child(
+                        div()
+                            .flex_none()
+                            .mr_2()
+                            .rounded_md()
+                            .px_2()
+                            .bg(rgb(0x314769))
+                            .text_sm()
+                            .child(match parse(&self.input.text, self.mode).0 {
+                                Mode::All => "全部",
+                                Mode::Apps => "仅应用",
+                                Mode::Documents => "仅文档",
+                                Mode::Files => "仅文件",
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(self.input_element(cx)),
+                    ),
             )
             .child(
                 div()
@@ -430,8 +576,8 @@ fn main() {
                     while let Ok(text) = changes.recv().await {
                         if panel
                             .update(cx, |panel: &mut Panel, cx| {
-                                panel.history.push(&text);
-                                if panel.input.text.starts_with("cb ") {
+                                Arc::make_mut(&mut panel.history).push(&text);
+                                if clipboard_query(&panel.last, panel.mode) {
                                     panel.query(cx);
                                 }
                             })
@@ -460,7 +606,7 @@ fn main() {
                             .update(cx, |panel: &mut Panel, cx| {
                                 panel.usage = snapshot;
                                 if panel.index.is_some()
-                                    && panel.input.text.is_empty()
+                                    && panel.last.is_empty()
                                     && panel.selected == Some(0)
                                     && !panel.opening.active()
                                 {
@@ -481,10 +627,41 @@ fn main() {
                         .await;
                     let _ = panel.update(cx, |panel: &mut Panel, cx| {
                         panel.index = Some(index);
-                        if !panel.opening.active() && !panel.input.text.starts_with("cb ") {
+                        if !panel.opening.active() && !clipboard_query(&panel.last, panel.mode) {
                             panel.query(cx);
                         }
                     });
+                })
+                .detach();
+                let (jobs, rx) = async_channel::bounded::<Job>(1);
+                cx.spawn(async move |panel, cx| {
+                    while let Ok((id, work)) = rx.recv().await {
+                        let results = cx.background_executor().spawn(async move { work() }).await;
+                        if panel
+                            .update(cx, |panel: &mut Panel, cx| {
+                                if panel.epoch.load(Ordering::Relaxed) != id {
+                                    return;
+                                }
+                                // 排序期间仍可操作方向键，必须按回调执行时的选择重新定位。
+                                panel.selected = if panel.dirty {
+                                    Some(0)
+                                } else {
+                                    selection_after_query(
+                                        &panel.results,
+                                        panel.selected,
+                                        &results,
+                                        panel.manual_selection,
+                                    )
+                                };
+                                panel.dirty = false;
+                                panel.results = results;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 })
                 .detach();
                 Panel {
@@ -492,16 +669,21 @@ fn main() {
                     usage: Arc::new(Usage::default()),
                     launches,
                     writes,
-                    history: History::default(),
+                    history: Arc::default(),
                     input: input::Input::default(),
                     results: Vec::new(),
                     selected: Some(0),
                     manual_selection: false,
                     index: None,
-                    pending: None,
+                    jobs,
+                    epoch: Arc::default(),
+                    dirty: false,
+                    last: String::new(),
+                    mode: Mode::All,
                     opening: opening::Opening::default(),
                     error: None,
                     shortcut,
+                    hidden: false,
                 }
             })
         });
@@ -514,37 +696,51 @@ fn main() {
             }
         };
         cx.activate(true);
-        if let Ok(manager) = manager {
-            let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::unbounded();
+        let tray = tray::start(tx.clone());
+        if shortcut {
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
                 if event.id == key.id() && event.state == HotKeyState::Pressed {
-                    let _ = tx.try_send(());
+                    let _ = tx.try_send(tray::Event::Hotkey);
                 }
             }));
-            cx.spawn(async move |cx| {
-                let _manager = manager;
-                while rx.recv().await.is_ok() {
-                    if handle
-                        .update(cx, |panel, window, cx| {
-                            if should_hide(window) {
-                                panel.hide(window, cx);
-                            } else {
-                                #[cfg(target_os = "windows")]
-                                show_native(window, true);
-                                cx.activate(true);
-                                window.activate_window();
-                                window.focus(&panel.focus);
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            })
-            .detach();
         }
+        let mut resources = Some((tray, manager));
+        cx.on_app_quit(move |_| {
+            drop(resources.take());
+            async {}
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = rx.recv().await {
+                if matches!(event, tray::Event::Quit) {
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
+                if handle
+                    .update(cx, |panel, window, cx| {
+                        if match event {
+                            tray::Event::Toggle => !panel.hidden,
+                            _ => should_hide(window),
+                        } {
+                            panel.hide(window, cx);
+                        } else {
+                            #[cfg(target_os = "windows")]
+                            show_native(window, true);
+                            panel.hidden = false;
+                            cx.activate(true);
+                            window.activate_window();
+                            window.focus(&panel.focus);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
     });
 }
 
@@ -668,4 +864,36 @@ mod refresh_tests {
         );
         assert_eq!(selection_after_query(&after, None, &after, false), None);
     }
+}
+
+#[::core::prelude::v1::test]
+fn prefix_overrides_mode() {
+    assert_eq!(parse("doc abc", Mode::Apps), (Mode::Documents, "abc"));
+    assert_eq!(parse("file abc", Mode::Apps), (Mode::Files, "abc"));
+    assert_eq!(parse("app abc", Mode::All), (Mode::Apps, "abc"));
+    assert_eq!(parse("cb abc", Mode::Files), (Mode::All, "cb abc"));
+    assert_eq!(parse("=1", Mode::Files), (Mode::All, "=1"));
+}
+
+#[::core::prelude::v1::test]
+fn enter_only_opens_current_results() {
+    assert_eq!(enter(":quit", true), Enter::Quit);
+    assert_eq!(enter(":quit ", true), Enter::Wait);
+    assert_eq!(enter("app :quit", false), Enter::Open);
+    assert_eq!(enter("abc", true), Enter::Wait);
+}
+
+#[::core::prelude::v1::test]
+fn category_prefix_never_reinterprets_clipboard() {
+    assert!(!clipboard_query("app cb test", Mode::All));
+    assert!(clipboard_query("cb test", Mode::All));
+    assert!(clipboard_query("cb test", Mode::Apps));
+}
+#[::core::prelude::v1::test]
+fn category_search_excludes_calculations() {
+    for raw in ["1+2", "doc 1+2", "file 1+2"] {
+        let (mode, text) = parse(raw, Mode::Apps);
+        assert_eq!(calculation(mode, text), None);
+    }
+    assert_eq!(calculation(Mode::All, "1+2").as_deref(), Some("3"));
 }

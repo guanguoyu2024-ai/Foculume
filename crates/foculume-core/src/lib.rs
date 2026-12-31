@@ -3,7 +3,7 @@ mod index;
 mod launch;
 
 pub use discovery::{Platform, Scope};
-pub use index::Index;
+pub use index::{Index, Mode};
 pub use launch::{Launcher, OpenAction, SystemLauncher, launch_with};
 
 use std::path::PathBuf;
@@ -14,13 +14,19 @@ pub enum Kind {
     File,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Path(PathBuf),
+    Package(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchItem {
     pub id: PathBuf,
     pub title: String,
     pub subtitle: String,
     pub kind: Kind,
-    pub launch_target: PathBuf,
+    pub launch_target: LaunchTarget,
 }
 
 impl SearchItem {
@@ -30,7 +36,7 @@ impl SearchItem {
             title,
             subtitle: path.to_string_lossy().into_owned(),
             kind,
-            launch_target: path,
+            launch_target: LaunchTarget::Path(path),
         }
     }
 }
