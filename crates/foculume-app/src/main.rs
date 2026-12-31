@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod input;
+mod theme;
 use foculume_core::{History, Usage, calculate, preview};
 use std::{
     sync::{Arc, mpsc},
@@ -501,6 +502,27 @@ fn hint_text(shortcut: bool, is_macos: bool) -> &'static str {
         }
     }
 }
+fn active_mode_badge(raw: &str, mode: Mode) -> (theme::BadgeKind, &'static str) {
+    let (parsed_mode, parsed_query) = parse(raw, mode);
+    if clipboard_query(raw, mode) {
+        (theme::BadgeKind::Clipboard, "剪贴板")
+    } else if parsed_mode == Mode::All
+        && (raw.starts_with('=') || calculation(parsed_mode, parsed_query).is_some())
+    {
+        (theme::BadgeKind::Calculator, "计算器")
+    } else {
+        (
+            theme::badge_kind_for_mode(parsed_mode),
+            match parsed_mode {
+                Mode::All => "全部",
+                Mode::Apps => "仅应用",
+                Mode::Documents => "仅文档",
+                Mode::Files => "仅文件",
+            },
+        )
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = hint_text(self.shortcut, cfg!(target_os = "macos"));
@@ -524,23 +546,57 @@ impl Render for Panel {
         } else {
             ""
         };
+        let (mode_kind, mode_label) = active_mode_badge(&self.input.text, self.mode);
+        let mode_badge = theme::badge_style(mode_kind);
         let start = self.selected.unwrap_or_default().saturating_sub(6);
+        // 状态行始终占用固定高度，提示出现或消失时结果列表不会上下跳动；仅按消息类型切换暖金主题配色。
+        let feedback = div()
+            .flex_none()
+            .h(px(24.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::color_alpha(theme::TRANSPARENT))
+            .text_xs()
+            .truncate();
+        let feedback = match &self.error {
+            Some(msg) if msg == "已复制" => feedback
+                .text_color(theme::color(theme::NOTICE_TEXT))
+                .child(msg.clone()),
+            Some(msg) => feedback
+                .bg(theme::color_alpha(theme::ERROR_BG))
+                .border_color(theme::color_alpha(theme::ERROR_BORDER))
+                .text_color(theme::color(theme::ERROR_TEXT))
+                .child(msg.clone()),
+            None => feedback
+                .text_color(theme::color(theme::STATUS_TEXT))
+                .child(status),
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
+            .gap_2()
             .p_3()
-            .bg(rgb(0x171b23))
-            .text_color(rgb(0xf5f7fa))
+            .bg(theme::color(theme::WINDOW_BG))
+            .border_1()
+            .border_color(theme::color_alpha(theme::BORDER_GLOW))
+            .text_color(theme::color(theme::TEXT_PRIMARY))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()
                     .relative()
-                    .h(px(54.))
+                    .h(px(52.))
                     .px_3()
                     .flex()
                     .items_center()
+                    .rounded_lg()
+                    .bg(theme::color(theme::SURFACE_BG))
+                    .border_1()
+                    .border_color(theme::color(theme::BORDER_SUBTLE))
                     .text_xl()
                     .overflow_hidden()
                     .child(
@@ -549,15 +605,13 @@ impl Render for Panel {
                             .mr_2()
                             .rounded_md()
                             .px_2()
-                            .bg(rgb(0x314769))
-                            .text_sm()
-                            .child(match parse(&self.input.text, self.mode).0 {
-                                Mode::All if clipboard => "剪贴板",
-                                Mode::All => "全部",
-                                Mode::Apps => "仅应用",
-                                Mode::Documents => "仅文档",
-                                Mode::Files => "仅文件",
-                            }),
+                            .py(px(2.))
+                            .bg(theme::color(mode_badge.bg))
+                            .border_1()
+                            .border_color(theme::color_alpha(mode_badge.border))
+                            .text_xs()
+                            .text_color(theme::color(mode_badge.text))
+                            .child(mode_label),
                     )
                     .child(
                         div()
@@ -570,15 +624,15 @@ impl Render for Panel {
             .child(
                 div()
                     .flex_1()
-                    .child(
-                        div()
-                            .h(px(20.))
-                            .truncate()
-                            .child(self.error.clone().unwrap_or_else(|| status.into())),
-                    )
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(feedback)
                     .children(self.results.iter().enumerate().skip(start).take(7).map(
                         |(i, item)| {
-                            let app = item.label == "应用";
+                            let is_selected = Some(i) == self.selected;
+                            let row_badge =
+                                theme::badge_style(theme::badge_kind_for_label(item.label));
                             let path = item
                                 .subtitle
                                 .chars()
@@ -592,41 +646,92 @@ impl Render for Panel {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .px_3()
+                                .pl(px(8.))
+                                .pr_3()
                                 .h(px(44.))
-                                .rounded_md()
-                                .when(Some(i) == self.selected, |d| d.bg(rgb(0x314769)))
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(if is_selected {
+                                    theme::color_alpha(theme::ROW_SELECTED_BORDER)
+                                } else {
+                                    theme::color_alpha(theme::TRANSPARENT)
+                                })
+                                .when(is_selected, |d| {
+                                    d.bg(theme::color_alpha(theme::ROW_SELECTED_BG))
+                                })
                                 .child(
                                     div()
+                                        .flex_none()
+                                        .w(px(3.))
+                                        .h(px(22.))
+                                        .rounded_full()
+                                        .when(is_selected, |d| {
+                                            d.bg(theme::color(theme::ROW_INDICATOR))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .bg(theme::color(row_badge.bg))
+                                        .border_1()
+                                        .border_color(theme::color_alpha(row_badge.border))
                                         .text_xs()
-                                        .text_color(rgb(if app { 0x7fe4cd } else { 0xaac6ff }))
+                                        .text_color(theme::color(row_badge.text))
                                         .child(item.label),
                                 )
-                                .child(div().flex_1().truncate().child(
-                                    StyledText::new(item.title.clone()).with_highlights(
-                                        item.ranges.iter().cloned().map(|r| {
-                                            (
-                                                r,
-                                                HighlightStyle {
-                                                    color: Some(rgb(0xffda83).into()),
-                                                    ..Default::default()
-                                                },
-                                            )
-                                        }),
-                                    ),
-                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(theme::color(if is_selected {
+                                            theme::TEXT_SELECTED
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        }))
+                                        .child(
+                                            StyledText::new(item.title.clone()).with_highlights(
+                                                item.ranges.iter().cloned().map(|r| {
+                                                    (
+                                                        r,
+                                                        HighlightStyle {
+                                                            color: Some(
+                                                                theme::color(
+                                                                    theme::MATCH_HIGHLIGHT,
+                                                                )
+                                                                .into(),
+                                                            ),
+                                                            font_weight: Some(FontWeight::SEMIBOLD),
+                                                            ..Default::default()
+                                                        },
+                                                    )
+                                                }),
+                                            ),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .max_w(px(300.))
                                         .truncate()
                                         .text_xs()
-                                        .text_color(rgb(0xb4c0d1))
+                                        .text_color(theme::color(theme::TEXT_SECONDARY))
                                         .child(path),
                                 )
                         },
                     )),
             )
-            .child(div().px_3().text_xs().text_color(rgb(0xb4c0d1)).child(hint))
+            .child(
+                div()
+                    .pt_2()
+                    .px_2()
+                    .border_t_1()
+                    .border_color(theme::color(theme::DIVIDER))
+                    .text_xs()
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(hint),
+            )
     }
 }
 
@@ -1042,4 +1147,36 @@ fn hidden_or_superseded_caret_stops() {
     assert!(!blink_active(true, 2, 2));
     assert!(!blink_active(false, 3, 2));
     assert!(blink_active(false, 3, 3));
+}
+
+#[::core::prelude::v1::test]
+fn active_mode_badge_covers_all_six_modes() {
+    assert_eq!(
+        active_mode_badge("", Mode::All),
+        (theme::BadgeKind::All, "全部")
+    );
+    assert_eq!(
+        active_mode_badge("app code", Mode::All),
+        (theme::BadgeKind::Apps, "仅应用")
+    );
+    assert_eq!(
+        active_mode_badge("notes", Mode::Documents),
+        (theme::BadgeKind::Documents, "仅文档")
+    );
+    assert_eq!(
+        active_mode_badge("file cargo", Mode::All),
+        (theme::BadgeKind::Files, "仅文件")
+    );
+    assert_eq!(
+        active_mode_badge("24*24", Mode::All),
+        (theme::BadgeKind::Calculator, "计算器")
+    );
+    assert_eq!(
+        active_mode_badge("=1+2", Mode::Files),
+        (theme::BadgeKind::Calculator, "计算器")
+    );
+    assert_eq!(
+        active_mode_badge("cb token", Mode::Apps),
+        (theme::BadgeKind::Clipboard, "剪贴板")
+    );
 }

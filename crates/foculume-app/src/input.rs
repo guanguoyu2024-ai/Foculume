@@ -1,4 +1,4 @@
-use super::Panel;
+use super::{Panel, theme};
 use gpui::*;
 use std::ops::Range;
 
@@ -189,7 +189,7 @@ impl Panel {
                             len: display.len(),
                             font: style.font(),
                             color: if text.is_empty() {
-                                rgb(0x96a1b4).into()
+                                theme::color(theme::TEXT_MUTED).into()
                             } else {
                                 style.color
                             },
@@ -214,9 +214,9 @@ impl Panel {
                         if focus.is_focused(window) && (visible || rect.size.width > px(0.)) {
                             let color = if rect.size.width == px(0.) {
                                 rect.size.width = px(2.);
-                                rgb(0xaac6ff)
+                                theme::color(theme::INPUT_CARET)
                             } else {
-                                rgb(0x314769)
+                                theme::color_alpha(theme::INPUT_SELECTION_BG)
                             };
                             window.paint_quad(fill(rect, color).corner_radii(px(1.)));
                         }
@@ -227,7 +227,8 @@ impl Panel {
                                 mark.size.width,
                                 &UnderlineStyle {
                                     thickness: px(1.),
-                                    color: Some(style.color),
+                                    // 预编辑下划线与光标同用暖金色，和普通正文区分开。
+                                    color: Some(theme::color(theme::INPUT_CARET).into()),
                                     wavy: false,
                                 },
                             );
